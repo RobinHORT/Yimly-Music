@@ -246,21 +246,20 @@ class MainViewModel(
                 downloadingTrackKeys.add(key)
             }
 
+            var activeDownloadJobId: String? = null
             try {
                 val preExistingIds = musicRepository.getAllSongsSnapshot().map { it.id }.toSet()
                 _downloadStatusMap.value = _downloadStatusMap.value + (key to "Resolving library...")
 
                 val libraryId = try {
-                    val settings = musicRepository.getDownloaderSettings()
-                    settings.libraryId?.takeIf { it.isNotBlank() }
-                        ?: throw IllegalStateException("No library configured")
+                    musicRepository.getDefaultLibraryId()
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (e: Exception) {
                     val message = if (e is retrofit2.HttpException && (e.code() == 401 || e.code() == 403)) {
-                        "Access denied: Administrator privileges required."
-                    } else if (e.message == "No library configured") {
-                        "Failed: No library configured"
+                        "Access denied: an authenticated account is required."
+                    } else if (e.message?.contains("No Yimzo media library") == true) {
+                        "Failed: ${e.message}"
                     } else {
                         "Failed: ${e.message ?: "Unknown error"}"
                     }
@@ -283,6 +282,7 @@ class MainViewModel(
                     return@launch
                 }
 
+                activeDownloadJobId = jobId
                 var isJobFinished = false
                 var isDownloadSuccessful = false
                 var failureReason: String? = null
@@ -290,8 +290,7 @@ class MainViewModel(
                 var consecutivePollFailures = 0
                 val maxPolls = 120
                 val maxConsecutivePollFailures = 5
-                var hasAttemptedRetry = false
-                val activeStatuses = setOf("queued", "pending", "downloading", "running", "searching", "tagging", "processing", "retrying")
+                val activeStatuses = setOf("queued", "pending", "downloading", "running", "searching", "tagging", "processing", "cancelling")
 
                 while (!isJobFinished && pollCount < maxPolls) {
                     kotlinx.coroutines.delay(downloaderPollDelayMs)
@@ -311,14 +310,8 @@ class MainViewModel(
 
                         when {
                             trackStatus == "failed" || overallStatus == "failed" -> {
-                                if (!hasAttemptedRetry) {
-                                    hasAttemptedRetry = true
-                                    _downloadStatusMap.value = _downloadStatusMap.value + (key to "Retrying")
-                                    musicRepository.retryDownloadJob(jobId)
-                                } else {
-                                    isJobFinished = true
-                                    failureReason = "Failed: Job failed"
-                                }
+                                isJobFinished = true
+                                failureReason = "Failed: Job failed (Yimzo Core does not yet support retrying failed downloads)"
                             }
                             trackStatus == "cancelled" || overallStatus == "cancelled" -> {
                                 isJobFinished = true
@@ -366,6 +359,11 @@ class MainViewModel(
                     onComplete?.invoke(null)
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                activeDownloadJobId?.let { remoteJobId ->
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        runCatching { musicRepository.cancelDownloadJob(remoteJobId) }
+                    }
+                }
                 _downloadStatusMap.value = _downloadStatusMap.value + (key to "Cancelled")
                 throw cancelled
             } catch (e: Exception) {
@@ -551,15 +549,19 @@ class MainViewModel(
                 if (song != null) {
                     lyricsJob = launch {
                         _currentLyricsData.value = musicRepository.getLyricsForSong(song, mode)
-                        if (mode == LyricsFormatMode.ELRC) {
-                            val savedOffset = preferencesManager.getSongLyricsOffset(song.id, mode)
-                            _currentSongOffset.value = savedOffset ?: songElrcOffsets[song.id] ?: lyricsConfig.value.elrcOffsetMs
+                        val savedOffset = preferencesManager.getSongLyricsOffset(song.id, mode)
+                        val serverOffset = if (savedOffset == null) musicRepository.getLyricsOffset(song.id, mode) else null
+                        _currentSongOffset.value = if (mode == LyricsFormatMode.ELRC) {
+                            savedOffset
+                                ?: songElrcOffsets[song.id]
+                                ?: serverOffset
+                                ?: song.elrcOffsetMs
+                                ?: lyricsConfig.value.elrcOffsetMs
                         } else {
-                            val savedOffset = preferencesManager.getSongLyricsOffset(song.id, mode)
-                            val serverOffset = if (savedOffset == null) musicRepository.getLyricsOffset(song.id) else null
-                            _currentSongOffset.value = savedOffset
+                            savedOffset
                                 ?: songLrcOffsets[song.id]
                                 ?: serverOffset
+                                ?: song.lrcOffsetMs
                                 ?: song.lyricOffset
                                 ?: lyricsConfig.value.lrcOffsetMs
                         }
@@ -870,13 +872,18 @@ class MainViewModel(
         }
     }
 
-    suspend fun getLyricsText(songId: String): String {
-        return musicRepository.getLyricsText(songId)
+    suspend fun getLyricsText(songId: String, formatMode: LyricsFormatMode = LyricsFormatMode.LRC): String {
+        return musicRepository.getLyricsText(songId, formatMode)
     }
 
-    fun updateLyrics(songId: String, lrcText: String, onResult: ((Result<Unit>) -> Unit)? = null) {
+    fun updateLyrics(
+        songId: String,
+        lrcText: String,
+        onResult: ((Result<Unit>) -> Unit)? = null,
+        formatMode: LyricsFormatMode = LyricsFormatMode.LRC
+    ) {
         viewModelScope.launch {
-            val res = musicRepository.updateLyrics(songId, lrcText)
+            val res = musicRepository.updateLyrics(songId, lrcText, formatMode)
             if (res.isSuccess) {
                 val current = playbackInfo.value.currentSong
                 if (current?.id == songId) {
@@ -965,9 +972,8 @@ class MainViewModel(
         offsetUpdateJob = viewModelScope.launch {
             try {
                 preferencesManager.setSongLyricsOffset(songId, mode, offsetMs)
-                val isAdmin = userProfile.value?.isAdmin == true || userProfile.value?.role == "admin"
-                if (mode == LyricsFormatMode.LRC && isAdmin) {
-                    val result = musicRepository.updateLyricsOffset(songId, offsetMs)
+                if (userProfile.value != null) {
+                    val result = musicRepository.updateLyricsOffset(songId, offsetMs, mode)
                     if (result.isFailure) {
                         _uiMessage.value = "Offset saved on this device, but server sync failed: ${result.exceptionOrNull()?.message ?: "Unknown error"}"
                     }

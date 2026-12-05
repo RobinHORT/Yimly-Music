@@ -744,7 +744,7 @@ fun YimlyNavigation(
                 id = "",
                 title = track.title,
                 artist = track.artist,
-                album = track.album
+                album = track.album.orEmpty()
             )
             AddToPlaylistDialog(
                 song = displaySong,

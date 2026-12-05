@@ -1,22 +1,20 @@
 package com.example.data.api
 
-import com.example.data.models.AddPlaylistSongRequest
 import com.example.data.models.Album
 import com.example.data.models.Artist
 import com.example.data.models.Collaborator
-import com.example.data.models.CreatePlaylistRequest
 import com.example.data.models.GuestSongRequest
 import com.example.data.models.LoginRequest
-import com.example.data.models.LoginResponse
+import com.example.data.models.YimzoAuthResponse
+import com.example.data.models.YimzoProfileResponse
 import com.example.data.models.LyricsData
 import com.example.data.models.Playlist
 import com.example.data.models.SearchResult
-import com.example.data.models.SharePlaylistRequest
 import com.example.data.models.Song
-import com.example.data.models.UpdatePlaylistRequest
 import com.example.data.models.UserProfile
 import com.example.data.models.YimlySession
 import okhttp3.ResponseBody
+import retrofit2.Response
 import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
@@ -27,56 +25,61 @@ import retrofit2.http.Query
 
 interface YimlyApiService {
 
-    // Auth
+    // Auth — Yimzo Core sets an HTTP-only yimsta_token cookie.
     @POST("api/auth/login")
-    suspend fun login(@Body request: LoginRequest): LoginResponse
+    suspend fun login(@Body request: LoginRequest): Response<YimzoAuthResponse>
 
     @GET("api/auth/me")
-    suspend fun getProfile(): UserProfile
+    suspend fun getProfile(): YimzoProfileResponse
 
     @POST("api/auth/logout")
     suspend fun logout(): Map<String, Any>
 
+    // Libraries
+    @GET("api/libraries")
+    suspend fun getLibraries(): ResponseBody
+
     // Songs
     @GET("api/songs")
     suspend fun getSongs(
-        @Query("q") query: String? = null,
+        @Query("query") query: String? = null,
         @Query("page") page: Int? = null,
-        @Query("limit") limit: Int? = null
+        @Query("limit") limit: Int? = null,
+        @Query("offset") offset: Int? = null
     ): ResponseBody
 
     @GET("api/songs/{id}")
-    suspend fun getSongById(@Path("id") id: String): Song
+    suspend fun getSongById(@Path("id") id: String): ResponseBody
 
     // Albums
     @GET("api/albums")
-    suspend fun getAlbums(): List<Album>
+    suspend fun getAlbums(): ResponseBody
 
     @GET("api/albums/{id}/songs")
     suspend fun getAlbumSongs(@Path("id") id: String): List<Song>
 
     // Artists
     @GET("api/artists")
-    suspend fun getArtists(): List<Artist>
+    suspend fun getArtists(): ResponseBody
 
     @GET("api/artists/{id}/songs")
     suspend fun getArtistSongs(@Path("id") id: String): List<Song>
 
     // Playlists
     @GET("api/playlists")
-    suspend fun getPlaylists(): List<Playlist>
+    suspend fun getPlaylists(): ResponseBody
 
     @GET("api/playlists/{id}")
-    suspend fun getPlaylistById(@Path("id") id: String): Playlist
+    suspend fun getPlaylistById(@Path("id") id: String): ResponseBody
 
     @GET("api/playlists/{id}/songs")
     suspend fun getPlaylistSongs(@Path("id") id: String): List<Song>
 
     @POST("api/playlists")
-    suspend fun createPlaylist(@Body request: CreatePlaylistRequest): Playlist
+    suspend fun createPlaylist(@Body request: Map<String, String?>): ResponseBody
 
-    @PUT("api/playlists/{id}")
-    suspend fun updatePlaylist(@Path("id") id: String, @Body request: UpdatePlaylistRequest): Playlist
+    @retrofit2.http.PATCH("api/playlists/{id}")
+    suspend fun updatePlaylist(@Path("id") id: String, @Body request: Map<String, String?>): ResponseBody
 
     @POST("api/playlists/{id}/cover")
     suspend fun uploadPlaylistCover(
@@ -88,14 +91,14 @@ interface YimlyApiService {
     suspend fun deletePlaylist(@Path("id") id: String): Map<String, Any>
 
     @POST("api/playlists/{id}/songs")
-    suspend fun addSongToPlaylist(@Path("id") id: String, @Body request: AddPlaylistSongRequest): Map<String, Any>
+    suspend fun addSongToPlaylist(@Path("id") id: String, @Body request: Map<String, List<Long>>): Map<String, Any>
 
     @DELETE("api/playlists/{id}/songs/{songId}")
     suspend fun removeSongFromPlaylist(@Path("id") playlistId: String, @Path("songId") songId: String): Map<String, Any>
 
     // Sharing & Collaborators
     @POST("api/playlists/{id}/share")
-    suspend fun sharePlaylist(@Path("id") id: String, @Body request: SharePlaylistRequest): Map<String, Any>
+    suspend fun sharePlaylist(@Path("id") id: String, @Body request: Map<String, List<Long>>): Map<String, Any>
 
     @GET("api/playlists/{id}/collaborators")
     suspend fun getCollaborators(@Path("id") id: String): List<Collaborator>
@@ -108,7 +111,7 @@ interface YimlyApiService {
 
     // Favorites
     @GET("api/favorites")
-    suspend fun getFavorites(): List<Song>
+    suspend fun getFavorites(): ResponseBody
 
     @POST("api/favorites/{songId}")
     suspend fun addFavorite(@Path("songId") songId: String): Map<String, Any>
@@ -117,8 +120,8 @@ interface YimlyApiService {
     suspend fun removeFavorite(@Path("songId") songId: String): Map<String, Any>
 
     // Search
-    @GET("api/search")
-    suspend fun search(@Query("q") query: String): SearchResult
+    @GET("api/songs")
+    suspend fun search(@Query("query") query: String): ResponseBody
 
     // Lyrics
     @GET("api/songs/{songId}/lyrics")
@@ -133,7 +136,7 @@ interface YimlyApiService {
     @retrofit2.http.PATCH("api/songs/{id}/lrc")
     suspend fun patchLyrics(@Path("id") id: String, @Body body: okhttp3.RequestBody): okhttp3.ResponseBody
 
-    @PUT("api/songs/{id}/lrc")
+    @PUT("api/songs/{id}/lyrics")
     suspend fun updateLyricsJson(@Path("id") id: String, @Body request: Map<String, String>): Map<String, Any>
 
     @DELETE("api/songs/{id}/lrc")
@@ -142,7 +145,7 @@ interface YimlyApiService {
     @DELETE("api/songs/{id}")
     suspend fun deleteSong(@Path("id") id: String): Map<String, Any>
 
-    @GET("api/songs/{id}/lyrics/offset")
+    @GET("api/songs/{id}/lyrics")
     suspend fun getLyricsOffset(@Path("id") id: String): com.example.data.models.LyricsOffsetResponse
 
     @PUT("api/songs/{id}/lyrics/offset")
@@ -151,19 +154,16 @@ interface YimlyApiService {
     @POST("api/downloader/resolve")
     suspend fun resolveDownloader(@Body request: com.example.data.models.DownloaderResolveRequest): com.example.data.models.DownloaderResolveResponse
 
-    @POST("api/downloader/start")
-    suspend fun startDownload(@Body request: com.example.data.models.DownloaderStartRequest): com.example.data.models.DownloaderStartResponse
+    @POST("api/downloader/jobs")
+    suspend fun startDownload(@Body request: com.example.data.models.DownloaderStartRequest): ResponseBody
 
-    @GET("api/downloader/jobs/{jobId}")
-    suspend fun getDownloadJob(@Path("jobId") jobId: String): com.example.data.models.DownloaderJobResponse
+    @GET("api/downloader/jobs")
+    suspend fun getDownloadJobs(): ResponseBody
 
-    @POST("api/downloader/jobs/{jobId}/retry-failed")
-    suspend fun retryDownloadJob(@Path("jobId") jobId: String): Map<String, Any>
+    @DELETE("api/downloader/jobs/{jobId}")
+    suspend fun cancelDownloadJob(@Path("jobId") jobId: String): Map<String, Any>
 
-    @GET("api/downloader/settings")
-    suspend fun getDownloaderSettings(): com.example.data.models.DownloaderSettingsResponse
-
-    // Sessions
+    // Legacy session methods are retained until call-site audit determines whether they are used.
     @GET("api/sessions/{code}")
     suspend fun getSession(@Path("code") code: String): YimlySession
 

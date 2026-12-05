@@ -27,7 +27,7 @@ class InstrumentalToggleClickDebugTest {
         title = "Hello",
         artist = "Adele",
         album = "25",
-        instrumentalAudioPath = "/api/songs/adele_hello_1/audio?type=instrumental",
+        instrumentalAudioPath = "/api/songs/adele_hello_1/audio?variant=instrumental",
         hasInstrumental = true
     )
 
@@ -82,7 +82,7 @@ class InstrumentalToggleClickDebugTest {
             title = "Hello",
             artist = "Adele",
             album = "25",
-            explicitAudioUrl = "https://music.yimly.io/api/songs/1985/audio?type=main",
+            explicitAudioUrl = "https://music.yimly.io/api/songs/1985/audio?variant=original",
             instrumentalAudioPath = null,
             hasInstrumental = false
         )
@@ -96,25 +96,25 @@ class InstrumentalToggleClickDebugTest {
         val player = playbackManager.player
         val initialUri = player?.currentMediaItem?.requestMetadata?.mediaUri
             ?: player?.currentMediaItem?.localConfiguration?.uri
-        assertTrue("Initial player URI must be main vocal", initialUri.toString().contains("type=main"))
+        assertTrue("Initial player URI must be main vocal", initialUri.toString().contains("variant=original"))
         assertFalse("Initial isInstrumental state must be false", playbackManager.playbackInfo.value.isInstrumental)
 
-        // 2. Toggle Instrumental ON -> MUST resolve to type=instrumental even though hasInstrumental was false
+        // 2. Toggle Instrumental ON -> MUST resolve to variant=instrumental even though hasInstrumental was false
         playbackManager.toggleInstrumental()
         waitForCondition { it.isInstrumental }
 
         val instrumentalUri = player?.currentMediaItem?.requestMetadata?.mediaUri
             ?: player?.currentMediaItem?.localConfiguration?.uri
-        assertTrue("Instrumental URI must be requested directly", instrumentalUri.toString().contains("type=instrumental"))
+        assertTrue("Instrumental URI must be requested directly", instrumentalUri.toString().contains("variant=instrumental"))
         assertTrue("Instrumental isInstrumental state must be true", playbackManager.playbackInfo.value.isInstrumental)
 
-        // 3. Toggle Instrumental OFF -> MUST switch back to type=main
+        // 3. Toggle Instrumental OFF -> MUST switch back to variant=original
         playbackManager.toggleInstrumental()
         waitForCondition { !it.isInstrumental }
 
         val backToVocalUri = player?.currentMediaItem?.requestMetadata?.mediaUri
             ?: player?.currentMediaItem?.localConfiguration?.uri
-        assertTrue("Vocal URI must be restored", backToVocalUri.toString().contains("type=main"))
+        assertTrue("Vocal URI must be restored", backToVocalUri.toString().contains("variant=original"))
         assertFalse("Playback state isInstrumental must be false", playbackManager.playbackInfo.value.isInstrumental)
     }
 
@@ -125,7 +125,7 @@ class InstrumentalToggleClickDebugTest {
             title = "No Instrumental Track",
             artist = "Artist",
             album = "Album",
-            explicitAudioUrl = "https://music.yimly.io/api/songs/test_no_inst_404/audio?type=main",
+            explicitAudioUrl = "https://music.yimly.io/api/songs/test_no_inst_404/audio?variant=original",
             hasInstrumental = false
         )
 
@@ -152,6 +152,6 @@ class InstrumentalToggleClickDebugTest {
         assertFalse("After error, hasInstrumental should be false", playbackManager.playbackInfo.value.hasInstrumental)
         val fallbackUri = player?.currentMediaItem?.requestMetadata?.mediaUri
             ?: player?.currentMediaItem?.localConfiguration?.uri
-        assertTrue("Fallback player URI must be main vocal", fallbackUri.toString().contains("type=main"))
+        assertTrue("Fallback player URI must be main vocal", fallbackUri.toString().contains("variant=original"))
     }
 }

@@ -21,14 +21,14 @@ class InstrumentalPlaybackTest {
             hasInstrumental = true
         )
 
-        // 1. OFF -> /api/songs/{songId}/audio?type=main
+        // 1. OFF -> /api/songs/{songId}/audio?variant=original
         val mainUrl = songWithInst.audioUrl
-        assertTrue(mainUrl.contains("/api/songs/song_101/audio?type=main"))
+        assertTrue(mainUrl.contains("/api/songs/song_101/audio?variant=original"))
 
-        // 2. ON -> /api/songs/{songId}/audio?type=instrumental
+        // 2. ON -> /api/songs/{songId}/audio?variant=instrumental
         val instUrl = songWithInst.directInstrumentalAudioUrl
         assertNotNull(instUrl)
-        assertTrue(instUrl!!.contains("/api/songs/song_101/audio?type=instrumental"))
+        assertTrue(instUrl!!.contains("/api/songs/song_101/audio?variant=instrumental"))
     }
 
     @Test
@@ -41,9 +41,9 @@ class InstrumentalPlaybackTest {
             hasInstrumental = false
         )
 
-        // OFF -> /api/songs/{songId}/audio?type=main
+        // OFF -> /api/songs/{songId}/audio?variant=original
         val mainUrl = songWithoutInst.audioUrl
-        assertTrue(mainUrl.contains("/api/songs/solo_202/audio?type=main"))
+        assertTrue(mainUrl.contains("/api/songs/solo_202/audio?variant=original"))
 
         // ON -> null (no instrumental available)
         val instUrl = songWithoutInst.directInstrumentalAudioUrl
@@ -57,14 +57,14 @@ class InstrumentalPlaybackTest {
             title = "Power",
             artist = "Kanye West",
             album = "MBDTF",
-            mainAudioPath = "/api/songs/song_303/audio?type=main",
-            instrumentalAudioPath = "/api/songs/song_303/audio?type=instrumental",
+            mainAudioPath = "/api/songs/song_303/audio?variant=original",
+            instrumentalAudioPath = "/api/songs/song_303/audio?variant=instrumental",
             hasInstrumental = true
         )
 
-        assertTrue(songWithExplicitPaths.audioUrl.contains("type=main"))
+        assertTrue(songWithExplicitPaths.audioUrl.contains("variant=original"))
         assertNotNull(songWithExplicitPaths.directInstrumentalAudioUrl)
-        assertTrue(songWithExplicitPaths.directInstrumentalAudioUrl!!.contains("type=instrumental"))
+        assertTrue(songWithExplicitPaths.directInstrumentalAudioUrl!!.contains("variant=instrumental"))
     }
 
     @Test

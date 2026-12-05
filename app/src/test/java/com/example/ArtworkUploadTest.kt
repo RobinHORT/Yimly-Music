@@ -17,6 +17,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.first
 import okhttp3.RequestBody
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -67,23 +69,30 @@ class ArtworkUploadTest {
                 )
             }
 
-            override suspend fun getPlaylistById(id: String): Playlist {
+            override suspend fun getPlaylistById(id: String): okhttp3.ResponseBody {
                 if (failPlaylistRefresh) throw IOException("Playlist refresh failed")
-                return playlistUpdateResponse
+                return playlistResponse(playlistUpdateResponse)
             }
 
             override suspend fun updatePlaylist(
                 id: String,
-                request: com.example.data.models.UpdatePlaylistRequest
-            ): Playlist {
+                request: Map<String, String?>
+            ): okhttp3.ResponseBody {
                 if (failPlaylistUpdate) throw IOException("Server rejected playlist update")
-                return playlistUpdateResponse.copy(
+                return playlistResponse(playlistUpdateResponse.copy(
                     id = id,
-                    name = request.name,
-                    description = request.description,
-                    isPublic = request.isPublic ?: playlistUpdateResponse.isPublic,
-                    rawCoverImageUrl = request.coverUrl
-                )
+                    name = request["name"] ?: playlistUpdateResponse.name,
+                    description = request["description"]
+                ))
+            }
+
+            private fun playlistResponse(playlist: Playlist): okhttp3.ResponseBody {
+                val moshi = com.squareup.moshi.Moshi.Builder()
+                    .addLast(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory())
+                    .build()
+                val json = """{"playlist":""" + moshi.adapter(Playlist::class.java).toJson(playlist) +
+                    ""","songIds":[],"songs":[]}"""
+                return json.toResponseBody("application/json".toMediaTypeOrNull())
             }
         }
 
@@ -103,23 +112,21 @@ class ArtworkUploadTest {
     }
 
     @Test
-    fun testArtworkUploadSendsRequestBodyAndUpdatesLocalDatabase() = runBlocking {
+    fun testPlaylistCoverReportsUnsupportedYimzoCapability() = runBlocking {
         val initialPlaylist = Playlist(id = "72", name = "Test Playlist")
         database.musicDao().insertPlaylist(initialPlaylist.toEntity())
 
-        val tempFile = File(context.cacheDir, "test_upload_cover.jpg")
-        val sampleBytes = ByteArray(1024) { 0x42 }
-        tempFile.writeBytes(sampleBytes)
+        var reportedUnsupported = false
+        try {
+            musicRepository.updatePlaylistArtwork("72", "content://example/cover.jpg")
+        } catch (error: UnsupportedOperationException) {
+            reportedUnsupported = error.message?.contains("playlist cover upload") == true
+        }
 
-        musicRepository.updatePlaylistArtwork("72", "file://${tempFile.absolutePath}")
-
-        assertEquals("72", uploadedPlaylistId)
-        assertEquals(1024L, uploadedBodySize)
-
-        val updated = database.musicDao().getPlaylistById("72")
-        assertNotNull(updated)
-        assertNotNull(updated?.coverUrl)
-        assertTrue(updated!!.coverUrl!!.contains("/api/playlists/72/cover"))
+        assertTrue(reportedUnsupported)
+        assertNull(uploadedPlaylistId)
+        assertEquals(0L, uploadedBodySize)
+        assertEquals(null, database.musicDao().getPlaylistById("72")?.coverUrl)
     }
 
     @Test

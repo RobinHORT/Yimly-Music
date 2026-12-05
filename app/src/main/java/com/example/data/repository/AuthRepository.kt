@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import com.example.data.api.YimlyApiService
+import com.example.data.datastore.AuthTokenHolder
 import com.example.data.datastore.PreferencesManager
 import com.example.data.models.AuthState
 import com.example.data.models.LoginRequest
@@ -14,6 +15,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Cookie
 import retrofit2.HttpException
 import java.io.IOException
 
@@ -49,10 +51,7 @@ class AuthRepository(
         val error = flows[5] as? String
 
         if (inMem != null) {
-            AuthState.Authenticated(
-                user = inMem.user,
-                token = inMem.token
-            )
+            AuthState.Authenticated(user = inMem.user, token = inMem.token)
         } else if (!token.isNullOrBlank() && !username.isNullOrBlank()) {
             AuthState.Authenticated(
                 user = UserProfile(
@@ -72,26 +71,26 @@ class AuthRepository(
     }
 
     init {
-        // Validate persisted session asynchronously on startup
         coroutineScope.launch {
-            val token = preferencesManager.authTokenFlow.firstOrNull()
-            if (!token.isNullOrBlank()) {
-                validatePersistedSession(token)
+            val cookieValue = preferencesManager.authTokenFlow.firstOrNull()
+            if (!cookieValue.isNullOrBlank()) {
+                AuthTokenHolder.token = cookieValue
+                validatePersistedSession(cookieValue)
             }
         }
     }
 
     suspend fun getActiveToken(): String? {
-        val inMemToken = _inMemorySession.value?.token
-        if (!inMemToken.isNullOrBlank()) return inMemToken
+        val inMemoryCookie = _inMemorySession.value?.token
+        if (!inMemoryCookie.isNullOrBlank()) return inMemoryCookie
         return preferencesManager.authTokenFlow.firstOrNull()
     }
 
-    private suspend fun validatePersistedSession(token: String) {
+    private suspend fun validatePersistedSession(cookieValue: String) {
         try {
-            val profile = apiService.getProfile()
+            val profile = apiService.getProfile().user.toUserProfile()
             preferencesManager.saveAuthSession(
-                token = token,
+                token = cookieValue,
                 userId = profile.id,
                 username = profile.username,
                 email = profile.email,
@@ -101,19 +100,14 @@ class AuthRepository(
                 isAdmin = profile.isAdmin,
                 rememberMe = true
             )
-            _inMemorySession.value = AuthSession(
-                user = profile,
-                token = token,
-                isPersistent = true
-            )
+            _inMemorySession.value = AuthSession(user = profile, token = cookieValue, isPersistent = true)
         } catch (e: HttpException) {
             if (e.code() == 401 || e.code() == 403) {
-                // Token expired on server
                 logout()
                 _authError.value = "Your session has expired. Please sign in again."
             }
         } catch (_: Exception) {
-            // Keep offline / cached credentials active if network is temporarily unreachable
+            // Keep the cached account available when the network is temporarily unreachable.
         }
     }
 
@@ -121,12 +115,19 @@ class AuthRepository(
         _authError.value = null
         try {
             val response = apiService.login(LoginRequest(username = username.trim(), password = password))
-            val user = response.user
-            val token = response.token
+            if (!response.isSuccessful) throw HttpException(response)
+            val body = response.body() ?: throw IOException("Yimzo returned an empty login response.")
+            val user = body.user.toUserProfile()
+            val setCookieHeaders = response.headers().values("Set-Cookie")
+            val cookieValue = setCookieHeaders.firstNotNullOfOrNull { header ->
+                Cookie.parse(response.raw().request.url, header)
+                    ?.takeIf { it.name == "yimsta_token" && it.value.isNotBlank() }
+                    ?.value
+            } ?: throw IOException("Yimzo login succeeded but did not return the yimsta_token session cookie.")
 
             if (rememberMe) {
                 preferencesManager.saveAuthSession(
-                    token = token,
+                    token = cookieValue,
                     userId = user.id,
                     username = user.username,
                     email = user.email,
@@ -137,7 +138,6 @@ class AuthRepository(
                     rememberMe = true
                 )
             } else {
-                // Clear any stored credentials from disk so they do not persist after app close
                 preferencesManager.saveAuthSession(
                     token = "",
                     userId = "",
@@ -147,24 +147,21 @@ class AuthRepository(
                 )
             }
 
-            _inMemorySession.value = AuthSession(
-                user = user,
-                token = token,
-                isPersistent = rememberMe
-            )
-
+            // Keep non-remembered sessions usable in this process without writing the cookie to disk.
+            AuthTokenHolder.token = cookieValue
+            _inMemorySession.value = AuthSession(user = user, token = cookieValue, isPersistent = rememberMe)
             Result.success(user)
         } catch (e: HttpException) {
             val msg = when (e.code()) {
                 401, 403 -> "Invalid username or password. Please try again."
-                404 -> "Authentication endpoint not found on server."
-                500, 502, 503 -> "Yimly server is temporarily unavailable (Error ${e.code()})."
+                404 -> "Authentication endpoint not found on Yimzo Core."
+                500, 502, 503 -> "Yimzo Core is temporarily unavailable (Error ${e.code()})."
                 else -> "Sign in failed: ${e.message()}"
             }
             _authError.value = msg
             Result.failure(Exception(msg, e))
         } catch (e: IOException) {
-            val msg = "Unable to connect to Yimly server. Please check your network."
+            val msg = e.message ?: "Unable to connect to Yimzo Core. Please check your network."
             _authError.value = msg
             Result.failure(Exception(msg, e))
         } catch (e: Exception) {
@@ -179,8 +176,9 @@ class AuthRepository(
         try {
             apiService.logout()
         } catch (_: Exception) {
-            // Ignore network errors during logout
+            // Still clear the local cookie if server-side revocation cannot be reached.
         }
+        AuthTokenHolder.token = null
         preferencesManager.clearAuthSession()
     }
 }

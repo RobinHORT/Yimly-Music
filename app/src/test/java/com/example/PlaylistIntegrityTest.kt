@@ -21,6 +21,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -155,7 +157,7 @@ class PlaylistIntegrityTest {
     @Test
     fun testOptimisticAdditionRollbackOnFailure() = runBlocking {
         val playlistId = "pl1"
-        val songId = "s1"
+        val songId = "1"
         fakeApi.shouldFailAdd = true
 
         try {
@@ -197,22 +199,27 @@ class PlaylistIntegrityTest {
 
         override suspend fun addSongToPlaylist(
             id: String,
-            request: com.example.data.models.AddPlaylistSongRequest
+            request: Map<String, List<Long>>
         ): Map<String, Any> {
             if (shouldFailAdd) throw Exception("Server error")
             val current = playlistSongsMap[id].orEmpty().toMutableList()
-            // In a real app we'd fetch the song, but here we just mock
-            current.add(Song(id = request.songId, title = "Added", artist = "Artist"))
+            val newId = request["songIds"]?.firstOrNull()?.toString() ?: "added"
+            current.add(Song(id = newId, title = "Added", artist = "Artist"))
             playlistSongsMap[id] = current
             return mapOf("success" to true)
         }
 
-        override suspend fun getPlaylistById(id: String): com.example.data.models.Playlist {
-            return com.example.data.models.Playlist(
+        override suspend fun getPlaylistById(id: String): okhttp3.ResponseBody {
+            val playlist = com.example.data.models.Playlist(
                 id = id,
-                name = "Test",
-                songs = playlistSongsMap[id] ?: emptyList()
+                name = "Test"
             )
+            val moshi = com.squareup.moshi.Moshi.Builder().addLast(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory()).build()
+            val playlistJson = moshi.adapter(com.example.data.models.Playlist::class.java).toJson(playlist)
+            val songsJson = moshi.adapter<List<Song>>(com.squareup.moshi.Types.newParameterizedType(List::class.java, Song::class.java))
+                .toJson(playlistSongsMap[id] ?: emptyList())
+            val json = """{"playlist":""" + playlistJson + ""","songIds":[],"songs":""" + songsJson + "}"
+            return json.toResponseBody("application/json".toMediaTypeOrNull())
         }
     }
 }

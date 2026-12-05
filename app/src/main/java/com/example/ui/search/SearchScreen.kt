@@ -590,9 +590,9 @@ fun ExternalSongItemRow(
                 Text(
                     text = buildString {
                         append(track.artist)
-                        if (track.album.isNotBlank()) {
+                        if (!track.album.isNullOrBlank()) {
                             append(" • ")
-                            append(track.album)
+                            append(track.album.orEmpty())
                         }
                         val dur = track.formattedDuration()
                         if (dur != "0:00") {

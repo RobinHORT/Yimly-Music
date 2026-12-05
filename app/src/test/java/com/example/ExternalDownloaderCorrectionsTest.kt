@@ -58,7 +58,7 @@ class ExternalDownloaderCorrectionsTest {
     private lateinit var viewModel: MainViewModel
 
     class FakeDownloaderTestApiService : SyncIdempotenceTest.FakeSyncApiService() {
-        var settingsLibraryId: String? = "configured_library_42"
+        var settingsLibraryId: String? = "42"
         var throwSettingsHttpCode: Int? = null
         var throwStartDownloadHttpCode: Int? = null
 
@@ -80,62 +80,59 @@ class ExternalDownloaderCorrectionsTest {
 
         override suspend fun addSongToPlaylist(
             id: String,
-            request: com.example.data.models.AddPlaylistSongRequest
+            request: Map<String, List<Long>>
         ): Map<String, Any> {
-            playlistAddCalls.add(id to request.songId)
+            playlistAddCalls.add(id to (request["songIds"]?.firstOrNull()?.toString() ?: ""))
             return mapOf("success" to true)
         }
 
-        override suspend fun getProfile(): UserProfile {
-            return UserProfile(
-                id = "admin_user",
-                username = "admin",
-                email = "admin@example.com",
-                role = "administrator",
-                rawIsAdmin = true
-            )
+        override suspend fun getProfile(): com.example.data.models.YimzoProfileResponse {
+            return com.example.data.models.YimzoProfileResponse(user = com.example.data.models.YimzoUserSummary(id = 1L, username = "admin", role = "admin"))
         }
 
-        override suspend fun getDownloaderSettings(): DownloaderSettingsResponse {
+        override suspend fun getLibraries(): okhttp3.ResponseBody {
             val code = throwSettingsHttpCode
             if (code != null) {
-                val errorBody = "{\"error\": \"Unauthorized\"}".toResponseBody("application/json".toMediaType())
+                val errorBody = """{"error":"Unauthorized"}""".toResponseBody("application/json".toMediaType())
                 throw HttpException(Response.error<Any>(code, errorBody))
             }
-            return DownloaderSettingsResponse(libraryId = settingsLibraryId, libraryName = "Main Music Library")
+            val libraries = settingsLibraryId?.let { """[{"id":$it,"name":"Main Music Library"}]""" } ?: "[]"
+            return """{"libraries":$libraries}""".toResponseBody("application/json".toMediaType())
         }
 
-        override suspend fun startDownload(request: DownloaderStartRequest): DownloaderStartResponse {
+        override suspend fun startDownload(request: DownloaderStartRequest): okhttp3.ResponseBody {
             val code = throwStartDownloadHttpCode
             if (code != null) {
-                val errorBody = "{\"error\": \"Forbidden\"}".toResponseBody("application/json".toMediaType())
+                val errorBody = """{"error":"Forbidden"}""".toResponseBody("application/json".toMediaType())
                 throw HttpException(Response.error<Any>(code, errorBody))
             }
             startDownloadCallCount++
-            capturedLibraryId = request.libraryId
+            capturedLibraryId = request.libraryId?.toString()
             capturedTracks = request.tracks
-            return DownloaderStartResponse(
-                jobId = "job_123",
-                message = "Started",
-                totalTracks = request.tracks.size,
-                libraryName = "Main Music Library",
-                libraryPath = "/music/lib"
-            )
+            val json = """{"job":{"id":"job_123","totalTracks":""" + request.tracks.size + "},"tracks":[]}"
+            return json.toResponseBody("application/json".toMediaType())
         }
 
-        override suspend fun getDownloadJob(jobId: String): DownloaderJobResponse {
+        override suspend fun getDownloadJobs(): okhttp3.ResponseBody {
             downloadJobPollCount++
             if (pollFailuresRemaining > 0) {
                 pollFailuresRemaining--
                 throw java.io.IOException("Temporary downloader polling failure")
             }
-            return jobResponse
+            val moshi = com.squareup.moshi.Moshi.Builder()
+                .addLast(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory())
+                .build()
+            val tracksJson = moshi.adapter<List<DownloaderJobTrack>>(
+                com.squareup.moshi.Types.newParameterizedType(List::class.java, DownloaderJobTrack::class.java)
+            ).toJson(jobResponse.tracks)
+            val progress = if (jobResponse.status == "completed") 100 else 0
+            val json = """{"jobs":[{"id":""" + "\"" + jobResponse.jobId + "\"," +
+                "\"status\":\"" + jobResponse.status + "\",\"progress\":" + progress +
+                ",\"tracks\":" + tracksJson + "}]}"
+            return json.toResponseBody("application/json".toMediaType())
         }
 
-        override suspend fun retryDownloadJob(jobId: String): Map<String, Any> {
-            retryDownloadCallCount++
-            return mapOf("success" to true)
-        }
+        override suspend fun cancelDownloadJob(jobId: String): Map<String, Any> = mapOf("ok" to true)
     }
 
     private fun pumpLooper(ms: Long = 100L) {
@@ -224,11 +221,11 @@ class ExternalDownloaderCorrectionsTest {
         val status = viewModel.downloadStatusMap.value["nightcall|kavinsky|drive|259"]
         assertEquals("Completed", status)
         assertEquals(1, fakeApi.startDownloadCallCount)
-        assertEquals("configured_library_42", fakeApi.capturedLibraryId)
+        assertEquals("42", fakeApi.capturedLibraryId)
     }
 
     @Test
-    fun testFailedJobHandlesRetryAndExplicitTerminalState() = runBlocking {
+    fun testFailedJobReportsUnsupportedRetryAndExplicitTerminalState() = runBlocking {
         val track = ExternalTrack(title = "Failed Track", artist = "Bad Artist")
         fakeApi.jobResponse = DownloaderJobResponse(
             id = "job_failed",
@@ -254,7 +251,7 @@ class ExternalDownloaderCorrectionsTest {
         assertNull(resultId)
         val status = viewModel.downloadStatusMap.value["failed track|bad artist"]
         assertTrue("Status should indicate failure: $status", status?.startsWith("Failed") == true)
-        assertTrue(fakeApi.retryDownloadCallCount >= 1)
+        assertEquals(0, fakeApi.retryDownloadCallCount)
     }
 
     @Test
@@ -480,7 +477,7 @@ class ExternalDownloaderCorrectionsTest {
         assertTrue(viewModel.downloadStatusMap.value["pending cleanup|artist p"]?.startsWith("Failed") == true)
 
         fakeApi.jobResponse = DownloaderJobResponse(id = "job_success_second", status = "completed")
-        fakeApi.songs = listOf(Song(id = "pending_song_1", title = track.title, artist = track.artist))
+        fakeApi.songs = listOf(Song(id = "101", title = track.title, artist = track.artist))
         viewModel.registerPendingPlaylistAdd(track, "successful_playlist")
         attempts = 0
         while (fakeApi.playlistAddCalls.isEmpty() && attempts < 150) {
@@ -489,14 +486,14 @@ class ExternalDownloaderCorrectionsTest {
             attempts++
         }
 
-        assertEquals(listOf("successful_playlist" to "pending_song_1"), fakeApi.playlistAddCalls)
+        assertEquals(listOf("successful_playlist" to "101"), fakeApi.playlistAddCalls)
         assertEquals(2, fakeApi.startDownloadCallCount)
     }
 
     @Test
-    fun testMissingDownloaderSettingsDoesNotFallbackToHardcodedLibrary() = runBlocking {
+    fun testMissingYimzoLibraryDoesNotFallbackToHardcodedLibrary() = runBlocking {
         val track = ExternalTrack(title = "No Lib Track", artist = "Artist N")
-        fakeApi.settingsLibraryId = null // Server returns null/empty library ID
+        fakeApi.settingsLibraryId = null // Yimzo returns an empty libraries list
 
         var callbackCalled = false
         var resultId: String? = "not_null"
@@ -518,13 +515,13 @@ class ExternalDownloaderCorrectionsTest {
         assertEquals(0, fakeApi.startDownloadCallCount)
         assertNull(fakeApi.capturedLibraryId)
         val status = viewModel.downloadStatusMap.value["no lib track|artist n"]
-        assertEquals("Failed: No library configured", status)
+        assertEquals("Failed: No Yimzo media library is configured", status)
     }
 
     @Test
-    fun testInaccessibleDownloaderSettingsForbiddenRejection() = runBlocking {
+    fun testInaccessibleYimzoLibraryListForbiddenRejection() = runBlocking {
         val track = ExternalTrack(title = "Forbidden Track", artist = "Artist F")
-        fakeApi.throwSettingsHttpCode = 403 // Non-admin access denied
+        fakeApi.throwSettingsHttpCode = 403 // Authenticated account is not permitted
 
         var callbackCalled = false
         var resultId: String? = "not_null"
@@ -544,8 +541,8 @@ class ExternalDownloaderCorrectionsTest {
         assertNull(resultId)
         assertEquals(0, fakeApi.startDownloadCallCount)
         val status = viewModel.downloadStatusMap.value["forbidden track|artist f"]
-        assertEquals("Access denied: Administrator privileges required.", status)
-        assertTrue(viewModel.uiMessage.value?.contains("Administrator privileges required") == true)
+        assertEquals("Access denied: an authenticated account is required.", status)
+        assertTrue(viewModel.uiMessage.value?.contains("authenticated account is required") == true)
     }
 
     @Test

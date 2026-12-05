@@ -9,12 +9,32 @@ data class LoginRequest(
     @Json(name = "password") val password: String
 )
 
+/** Yimzo Core returns numeric user IDs and a cookie-backed session, not a JSON bearer token. */
 @JsonClass(generateAdapter = true)
-data class LoginResponse(
-    @Json(name = "token") val token: String,
-    @Json(name = "user") val user: UserProfile,
-    @Json(name = "expires_in") val expiresIn: Long? = null
+data class YimzoAuthResponse(
+    @Json(name = "user") val user: YimzoUserSummary
 )
+
+@JsonClass(generateAdapter = true)
+data class YimzoProfileResponse(
+    @Json(name = "user") val user: YimzoUserSummary
+)
+
+@JsonClass(generateAdapter = true)
+data class YimzoUserSummary(
+    @Json(name = "id") val id: Long,
+    @Json(name = "username") val username: String,
+    @Json(name = "role") val role: String,
+    @Json(name = "createdAt") val createdAt: String? = null
+) {
+    fun toUserProfile() = UserProfile(
+        id = id.toString(),
+        username = username,
+        displayName = username,
+        rawIsAdmin = role.equals("admin", ignoreCase = true),
+        role = role
+    )
+}
 
 @JsonClass(generateAdapter = true)
 data class UserProfile(
@@ -49,12 +69,22 @@ data class SearchResult(
 data class ExternalTrack(
     @Json(name = "title") val title: String,
     @Json(name = "artist") val artist: String = "",
-    @Json(name = "album") val album: String = "",
+    @Json(name = "artists") val artists: List<String> = emptyList(),
+    @Json(name = "album") val album: String? = null,
+    @Json(name = "albumArtist") val albumArtist: String? = null,
     @Json(name = "duration") val durationSeconds: Long = 0L,
     @Json(name = "artworkUrl") val artworkUrl: String? = null,
     @Json(name = "releaseYear") val releaseYear: Int? = null,
+    @Json(name = "releaseDate") val releaseDate: String? = null,
     @Json(name = "trackNumber") val trackNumber: Int? = null,
+    @Json(name = "totalTracks") val totalTracks: Int? = null,
     @Json(name = "discNumber") val discNumber: Int? = null,
+    @Json(name = "genre") val genre: String? = null,
+    @Json(name = "isrc") val isrc: String? = null,
+    @Json(name = "provenance") val provenance: String? = null,
+    @Json(name = "source") val source: String? = null,
+    @Json(name = "spotifyUrl") val spotifyUrl: String? = null,
+    @Json(name = "youtubeUrl") val youtubeUrl: String? = null,
     @Json(name = "sourceUrl") val sourceUrl: String? = null,
     @Json(name = "spotifyId") val spotifyId: String? = null,
     @Json(name = "type") val type: String? = null
@@ -71,19 +101,21 @@ data class ExternalTrack(
 
 @JsonClass(generateAdapter = true)
 data class DownloaderResolveRequest(
-    @Json(name = "urlOrQuery") val urlOrQuery: String,
-    @Json(name = "offset") val offset: Int? = null
+    @Json(name = "query") val query: String,
+    @Json(name = "limit") val limit: Int = 10,
+    @Json(name = "offset") val offset: Int = 0
 )
 
 @JsonClass(generateAdapter = true)
 data class DownloaderResolveResponse(
     @Json(name = "tracks") val tracks: List<ExternalTrack> = emptyList(),
-    @Json(name = "type") val type: String? = null
+    @Json(name = "hasMore") val hasMore: Boolean = false,
+    @Json(name = "nextOffset") val nextOffset: Int = 0
 )
 
 @JsonClass(generateAdapter = true)
 data class DownloaderStartRequest(
-    @Json(name = "libraryId") val libraryId: String,
+    @Json(name = "libraryId") val libraryId: Long? = null,
     @Json(name = "tracks") val tracks: List<ExternalTrack>
 )
 
@@ -100,7 +132,7 @@ data class DownloaderStartResponse(
 data class DownloaderJobTrack(
     @Json(name = "title") val title: String,
     @Json(name = "artist") val artist: String = "",
-    @Json(name = "status") val status: String = "queued", // queued, searching, downloading, tagging, completed, failed
+    @Json(name = "status") val status: String = "queued",
     @Json(name = "progress") val progress: Int = 0,
     @Json(name = "error") val error: String? = null,
     @Json(name = "retryCount") val retryCount: Int = 0

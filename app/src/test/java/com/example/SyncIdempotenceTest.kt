@@ -329,11 +329,11 @@ class SyncIdempotenceTest {
         var favorites: List<Song> = emptyList()
         var shouldFail: Boolean = false
 
-        override suspend fun login(request: com.example.data.models.LoginRequest): com.example.data.models.LoginResponse {
+        override suspend fun login(request: com.example.data.models.LoginRequest): retrofit2.Response<com.example.data.models.YimzoAuthResponse> {
             throw NotImplementedError()
         }
 
-        override suspend fun getProfile(): com.example.data.models.UserProfile {
+        override suspend fun getProfile(): com.example.data.models.YimzoProfileResponse {
             throw NotImplementedError()
         }
 
@@ -342,24 +342,34 @@ class SyncIdempotenceTest {
         }
 
         private val songMoshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+        private val singleSongAdapter = songMoshi.adapter(Song::class.java)
+        private val albumListAdapter = songMoshi.adapter<List<Album>>(Types.newParameterizedType(List::class.java, Album::class.java))
+        private val artistListAdapter = songMoshi.adapter<List<Artist>>(Types.newParameterizedType(List::class.java, Artist::class.java))
+        private val playlistListAdapter = songMoshi.adapter<List<Playlist>>(Types.newParameterizedType(List::class.java, Playlist::class.java))
+        private val playlistAdapter = songMoshi.adapter(Playlist::class.java)
         private val songListAdapter = songMoshi.adapter<List<Song>>(
             Types.newParameterizedType(List::class.java, Song::class.java)
         )
 
-        override suspend fun getSongs(query: String?, page: Int?, limit: Int?): ResponseBody {
+        override suspend fun getSongs(query: String?, page: Int?, limit: Int?, offset: Int?): ResponseBody {
             if (shouldFail) throw IOException("Network unreachable")
-            val json = songListAdapter.toJson(songs)
+            val start = (offset ?: 0).coerceAtLeast(0)
+            val end = (start + (limit ?: 500)).coerceAtMost(songs.size)
+            val pageSongs = if (start >= songs.size) emptyList() else songs.subList(start, end)
+            val json = """{"items":""" + songListAdapter.toJson(pageSongs) + ""","total":""" + songs.size + "}"
             return json.toResponseBody("application/json".toMediaTypeOrNull())
         }
 
-        override suspend fun getSongById(id: String): Song {
+        override suspend fun getSongById(id: String): ResponseBody {
             if (shouldFail) throw IOException("Network unreachable")
-            return songs.first { it.id == id }
+            val songJson = singleSongAdapter.toJson(songs.first { it.id == id })
+            return """{"song":$songJson}""".toResponseBody("application/json".toMediaTypeOrNull())
         }
 
-        override suspend fun getAlbums(): List<Album> {
+        override suspend fun getAlbums(): ResponseBody {
             if (shouldFail) throw IOException("Network unreachable")
-            return albums
+            val json = """{"albums":""" + albumListAdapter.toJson(albums) + "}"
+            return json.toResponseBody("application/json".toMediaTypeOrNull())
         }
 
         override suspend fun getAlbumSongs(id: String): List<Song> {
@@ -367,9 +377,10 @@ class SyncIdempotenceTest {
             return songs
         }
 
-        override suspend fun getArtists(): List<Artist> {
+        override suspend fun getArtists(): ResponseBody {
             if (shouldFail) throw IOException("Network unreachable")
-            return artists
+            val json = """{"artists":""" + artistListAdapter.toJson(artists) + "}"
+            return json.toResponseBody("application/json".toMediaTypeOrNull())
         }
 
         override suspend fun getArtistSongs(id: String): List<Song> {
@@ -377,14 +388,17 @@ class SyncIdempotenceTest {
             return songs
         }
 
-        override suspend fun getPlaylists(): List<Playlist> {
+        override suspend fun getPlaylists(): ResponseBody {
             if (shouldFail) throw IOException("Network unreachable")
-            return playlists
+            val json = """{"playlists":""" + playlistListAdapter.toJson(playlists) + "}"
+            return json.toResponseBody("application/json".toMediaTypeOrNull())
         }
 
-        override suspend fun getPlaylistById(id: String): Playlist {
+        override suspend fun getPlaylistById(id: String): ResponseBody {
             if (shouldFail) throw IOException("Network unreachable")
-            return playlists.first { it.id == id }
+            val playlist = playlists.first { it.id == id }
+            val json = """{"playlist":""" + playlistAdapter.toJson(playlist) + ""","songIds":[],"songs":""" + songListAdapter.toJson(playlist.songs) + "}"
+            return json.toResponseBody("application/json".toMediaTypeOrNull())
         }
 
         override suspend fun getPlaylistSongs(id: String): List<Song> {
@@ -392,11 +406,11 @@ class SyncIdempotenceTest {
             return playlists.firstOrNull { it.id == id }?.songs ?: emptyList()
         }
 
-        override suspend fun createPlaylist(request: com.example.data.models.CreatePlaylistRequest): Playlist {
+        override suspend fun createPlaylist(request: Map<String, String?>): ResponseBody {
             throw NotImplementedError()
         }
 
-        override suspend fun updatePlaylist(id: String, request: com.example.data.models.UpdatePlaylistRequest): Playlist {
+        override suspend fun updatePlaylist(id: String, request: Map<String, String?>): ResponseBody {
             throw NotImplementedError()
         }
 
@@ -408,7 +422,7 @@ class SyncIdempotenceTest {
             throw NotImplementedError()
         }
 
-        override suspend fun addSongToPlaylist(id: String, request: com.example.data.models.AddPlaylistSongRequest): Map<String, Any> {
+        override suspend fun addSongToPlaylist(id: String, request: Map<String, List<Long>>): Map<String, Any> {
             return mapOf("success" to true)
         }
 
@@ -416,7 +430,7 @@ class SyncIdempotenceTest {
             return mapOf("success" to true)
         }
 
-        override suspend fun sharePlaylist(id: String, request: com.example.data.models.SharePlaylistRequest): Map<String, Any> {
+        override suspend fun sharePlaylist(id: String, request: Map<String, List<Long>>): Map<String, Any> {
             return mapOf("success" to true)
         }
 
@@ -432,9 +446,10 @@ class SyncIdempotenceTest {
             return mapOf("success" to true)
         }
 
-        override suspend fun getFavorites(): List<Song> {
+        override suspend fun getFavorites(): ResponseBody {
             if (shouldFail) throw IOException("Network unreachable")
-            return favorites
+            val ids = favorites.joinToString(",") { "\"" + it.id + "\"" }
+            return """{"songIds":[$ids]}""".toResponseBody("application/json".toMediaTypeOrNull())
         }
 
         override suspend fun addFavorite(songId: String): Map<String, Any> {
@@ -445,8 +460,8 @@ class SyncIdempotenceTest {
             return mapOf("success" to true)
         }
 
-        override suspend fun search(query: String): com.example.data.models.SearchResult {
-            return com.example.data.models.SearchResult()
+        override suspend fun search(query: String): ResponseBody {
+            return """{"items":[]}""".toResponseBody("application/json".toMediaTypeOrNull())
         }
 
         override suspend fun getLyrics(songId: String): okhttp3.ResponseBody {
@@ -489,21 +504,18 @@ class SyncIdempotenceTest {
             return com.example.data.models.DownloaderResolveResponse(emptyList())
         }
 
-        override suspend fun startDownload(request: com.example.data.models.DownloaderStartRequest): com.example.data.models.DownloaderStartResponse {
-            return com.example.data.models.DownloaderStartResponse("job_1", "Started", 1, "Library", "/path")
+        override suspend fun getLibraries(): ResponseBody =
+            """{"libraries":[{"id":1,"name":"Library"}]}""".toResponseBody("application/json".toMediaTypeOrNull())
+
+        override suspend fun startDownload(request: com.example.data.models.DownloaderStartRequest): ResponseBody {
+            val json = """{"job":{"id":"job_1","totalTracks":""" + request.tracks.size + "},"tracks":[]}"
+            return json.toResponseBody("application/json".toMediaTypeOrNull())
         }
 
-        override suspend fun getDownloadJob(jobId: String): com.example.data.models.DownloaderJobResponse {
-            return com.example.data.models.DownloaderJobResponse(id = jobId, status = "completed", tracks = emptyList())
-        }
+        override suspend fun getDownloadJobs(): ResponseBody =
+            """{"jobs":[]}""".toResponseBody("application/json".toMediaTypeOrNull())
 
-        override suspend fun retryDownloadJob(jobId: String): Map<String, Any> {
-            return mapOf("success" to true)
-        }
-
-        override suspend fun getDownloaderSettings(): com.example.data.models.DownloaderSettingsResponse {
-            return com.example.data.models.DownloaderSettingsResponse("lib_1", "Library")
-        }
+        override suspend fun cancelDownloadJob(jobId: String): Map<String, Any> = mapOf("ok" to true)
 
         override suspend fun getSession(code: String): com.example.data.models.YimlySession {
             throw NotImplementedError()

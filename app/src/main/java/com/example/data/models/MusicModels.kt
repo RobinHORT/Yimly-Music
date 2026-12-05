@@ -44,6 +44,8 @@ data class Song(
     @Json(name = "lyrics") val lyricsText: String? = null,
     @Json(name = "is_favorite") val isFavorite: Boolean = false,
     @Json(name = "lyricOffset") val lyricOffset: Long? = null,
+    @Json(name = "lrcOffsetMs") val lrcOffsetMs: Long = 0L,
+    @Json(name = "elrcOffsetMs") val elrcOffsetMs: Long = 0L,
     @Json(name = "added_at") val addedAt: Long = System.currentTimeMillis()
 ) {
     val artworkUrl: String?
@@ -77,24 +79,37 @@ data class Song(
     val hasInstrumentalEffective: Boolean
         get() = hasInstrumental || (hasInstrumentalSnake == true) || !effectiveInstrumentalAudioPath.isNullOrBlank() || !instrumentalAudioUrl.isNullOrBlank() || !instrumentalUrl.isNullOrBlank()
 
+    private fun normalizeCoreAudioVariant(url: String, variant: String): String {
+        if (!url.contains("/api/songs/") || !url.contains("/audio")) return url
+        val variantParameter = Regex("([?&])(?:type|variant)=[^&]*")
+        return if (variantParameter.containsMatchIn(url)) {
+            variantParameter.replace(url) { match -> match.groupValues[1] + "variant=" + variant }
+        } else if (url.contains("?")) {
+            "$url&variant=$variant"
+        } else {
+            "$url?variant=$variant"
+        }
+    }
+
     val audioUrl: String
         get() {
-            if (!explicitAudioUrl.isNullOrBlank()) return explicitAudioUrl
-            return effectiveMainAudioPath?.let {
+            val raw = explicitAudioUrl?.takeIf { it.isNotBlank() } ?: effectiveMainAudioPath?.let {
                 if (it.startsWith("http")) it else "${ServerUrlConfig.activeServerUrl}$it"
-            } ?: "${ServerUrlConfig.activeServerUrl}/api/songs/$id/audio?type=main"
+            } ?: "${ServerUrlConfig.activeServerUrl}/api/songs/$id/audio?variant=original"
+            return normalizeCoreAudioVariant(raw, "original")
         }
 
     val directInstrumentalAudioUrl: String?
         get() {
             val direct = instrumentalAudioUrl ?: instrumentalUrl
-            if (!direct.isNullOrBlank()) return direct
+            if (!direct.isNullOrBlank()) return normalizeCoreAudioVariant(direct, "instrumental")
             val path = effectiveInstrumentalAudioPath
             if (!path.isNullOrBlank()) {
-                return if (path.startsWith("http")) path else "${ServerUrlConfig.activeServerUrl}$path"
+                val resolved = if (path.startsWith("http")) path else "${ServerUrlConfig.activeServerUrl}$path"
+                return normalizeCoreAudioVariant(resolved, "instrumental")
             }
             if (hasInstrumentalEffective) {
-                return "${ServerUrlConfig.activeServerUrl}/api/songs/$id/audio?type=instrumental"
+                return "${ServerUrlConfig.activeServerUrl}/api/songs/$id/audio?variant=instrumental"
             }
             return null
         }
@@ -288,11 +303,16 @@ data class Collaborator(
 
 @JsonClass(generateAdapter = true)
 data class LyricsOffsetResponse(
-    @Json(name = "songId") val songId: String,
-    @Json(name = "lyricOffset") val lyricOffset: Long
-)
+    @Json(name = "songId") val songId: Any? = null,
+    @Json(name = "lrcOffsetMs") val lrcOffsetMs: Long = 0L,
+    @Json(name = "elrcOffsetMs") val elrcOffsetMs: Long = 0L
+) {
+    val lyricOffset: Long
+        get() = elrcOffsetMs
+}
 
 @JsonClass(generateAdapter = true)
 data class UpdateLyricsOffsetRequest(
-    @Json(name = "offset") val offset: Long
+    @Json(name = "format") val format: String = "elrc",
+    @Json(name = "offsetMs") val offsetMs: Long
 )

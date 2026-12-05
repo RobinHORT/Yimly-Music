@@ -36,7 +36,8 @@ class AuthInterceptor(
         val originalRequest = chain.request()
         val originalUrl = originalRequest.url
 
-        val token = tokenProvider?.invoke()?.takeIf { it.isNotBlank() }
+        // The stored value is the yimsta_token cookie value, not a bearer token.
+        val sessionCookie = tokenProvider?.invoke()?.takeIf { it.isNotBlank() }
             ?: AuthTokenHolder.token
 
         val defaultBaseUrl = PreferencesManager.DEFAULT_SERVER_URL.toHttpUrlOrNull()
@@ -60,9 +61,10 @@ class AuthInterceptor(
             requestBuilder.url(newUrl)
         }
 
-        // Attach Authorization header only for verified backend requests if authenticated
-        if (isBackendRequest && !token.isNullOrBlank()) {
-            requestBuilder.header("Authorization", "Bearer $token")
+        // Never send Yimzo's session cookie to external artwork/CDN/audio hosts.
+        if (isBackendRequest && !sessionCookie.isNullOrBlank()) {
+            requestBuilder.header("Cookie", "yimsta_token=$sessionCookie")
+            requestBuilder.removeHeader("Authorization")
         }
 
         val isAudioRequest = originalUrl.encodedPath.contains("/audio", ignoreCase = true)

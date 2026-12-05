@@ -62,14 +62,14 @@ class PerformanceRegressionTests {
 
             // Then getters return URLs pointing to the active default server
             assertEquals("https://default.yimly.link/api/songs/track_123/artwork", song.artworkUrl)
-            assertEquals("https://default.yimly.link/api/songs/track_123/audio?type=main", song.audioUrl)
+            assertEquals("https://default.yimly.link/api/songs/track_123/audio?variant=original", song.audioUrl)
 
             // When the active server URL is dynamically updated
             ServerUrlConfig.activeServerUrl = "https://custom.my-server.com:8443"
 
             // Then all song getters must immediately reflect the new server URL without process restart or hardcoding
             assertEquals("https://custom.my-server.com:8443/api/songs/track_123/artwork", song.artworkUrl)
-            assertEquals("https://custom.my-server.com:8443/api/songs/track_123/audio?type=main", song.audioUrl)
+            assertEquals("https://custom.my-server.com:8443/api/songs/track_123/audio?variant=original", song.audioUrl)
         } finally {
             ServerUrlConfig.activeServerUrl = previousUrl
         }
@@ -166,48 +166,71 @@ class PerformanceRegressionTests {
         }
 
         private val songMoshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+        private val singleSongAdapter = songMoshi.adapter(Song::class.java)
+        private val albumListAdapter = songMoshi.adapter<List<Album>>(Types.newParameterizedType(List::class.java, Album::class.java))
+        private val artistListAdapter = songMoshi.adapter<List<Artist>>(Types.newParameterizedType(List::class.java, Artist::class.java))
+        private val playlistListAdapter = songMoshi.adapter<List<Playlist>>(Types.newParameterizedType(List::class.java, Playlist::class.java))
+        private val playlistAdapter = songMoshi.adapter(Playlist::class.java)
         private val songListAdapter = songMoshi.adapter<List<Song>>(
             Types.newParameterizedType(List::class.java, Song::class.java)
         )
 
-        override suspend fun getSongs(query: String?, page: Int?, limit: Int?): ResponseBody {
+        override suspend fun getSongs(query: String?, page: Int?, limit: Int?, offset: Int?): ResponseBody {
             return trackCall("getSongs") {
-                val json = songListAdapter.toJson(songs)
+                val start = (offset ?: 0).coerceAtLeast(0)
+                val end = (start + (limit ?: 500)).coerceAtMost(songs.size)
+                val pageSongs = if (start >= songs.size) emptyList() else songs.subList(start, end)
+                val json = """{"items":""" + songListAdapter.toJson(pageSongs) + ""","total":""" + songs.size + "}"
                 json.toResponseBody("application/json".toMediaTypeOrNull())
             }
         }
 
-        override suspend fun getSongById(id: String): Song {
-            return songs.first { it.id == id }
+        override suspend fun getSongById(id: String): ResponseBody {
+            val songJson = singleSongAdapter.toJson(songs.first { it.id == id })
+            return """{"song":$songJson}""".toResponseBody("application/json".toMediaTypeOrNull())
         }
 
-        override suspend fun getFavorites(): List<Song> {
-            return trackCall("getFavorites") { favorites }
+        override suspend fun getFavorites(): ResponseBody {
+            return trackCall("getFavorites") {
+                val ids = favorites.joinToString(",") { "\"" + it.id + "\"" }
+                """{"songIds":[$ids]}""".toResponseBody("application/json".toMediaTypeOrNull())
+            }
         }
 
-        override suspend fun getAlbums(): List<Album> {
-            return trackCall("getAlbums") { albums }
+        override suspend fun getAlbums(): ResponseBody {
+            return trackCall("getAlbums") {
+                val json = """{"albums":""" + albumListAdapter.toJson(albums) + "}"
+                json.toResponseBody("application/json".toMediaTypeOrNull())
+            }
         }
 
         override suspend fun getAlbumSongs(id: String): List<Song> {
             return songs
         }
 
-        override suspend fun getArtists(): List<Artist> {
-            return trackCall("getArtists") { artists }
+        override suspend fun getArtists(): ResponseBody {
+            return trackCall("getArtists") {
+                val json = """{"artists":""" + artistListAdapter.toJson(artists) + "}"
+                json.toResponseBody("application/json".toMediaTypeOrNull())
+            }
         }
 
         override suspend fun getArtistSongs(id: String): List<Song> {
             return songs
         }
 
-        override suspend fun getPlaylists(): List<Playlist> {
-            return trackCall("getPlaylists") { playlists }
+        override suspend fun getPlaylists(): ResponseBody {
+            return trackCall("getPlaylists") {
+                val json = """{"playlists":""" + playlistListAdapter.toJson(playlists) + "}"
+                json.toResponseBody("application/json".toMediaTypeOrNull())
+            }
         }
 
-        override suspend fun getPlaylistById(id: String): Playlist {
+        override suspend fun getPlaylistById(id: String): ResponseBody {
             return trackCall("getPlaylistById_$id") {
-                playlists.first { it.id == id }
+                val playlist = playlists.first { it.id == id }
+                val json = """{"playlist":""" + playlistAdapter.toJson(playlist) + ""","songIds":[],"songs":""" + songListAdapter.toJson(playlist.songs) + "}"
+                json.toResponseBody("application/json".toMediaTypeOrNull())
             }
         }
 
@@ -217,22 +240,22 @@ class PerformanceRegressionTests {
             }
         }
 
-        override suspend fun login(request: com.example.data.models.LoginRequest): com.example.data.models.LoginResponse = throw NotImplementedError()
-        override suspend fun getProfile(): com.example.data.models.UserProfile = throw NotImplementedError()
+        override suspend fun login(request: com.example.data.models.LoginRequest): retrofit2.Response<com.example.data.models.YimzoAuthResponse> = throw NotImplementedError()
+        override suspend fun getProfile(): com.example.data.models.YimzoProfileResponse = throw NotImplementedError()
         override suspend fun logout(): Map<String, Any> = mapOf("success" to true)
-        override suspend fun createPlaylist(request: com.example.data.models.CreatePlaylistRequest): Playlist = throw NotImplementedError()
-        override suspend fun updatePlaylist(id: String, request: com.example.data.models.UpdatePlaylistRequest): Playlist = throw NotImplementedError()
+        override suspend fun createPlaylist(request: Map<String, String?>): ResponseBody = throw NotImplementedError()
+        override suspend fun updatePlaylist(id: String, request: Map<String, String?>): ResponseBody = throw NotImplementedError()
         override suspend fun uploadPlaylistCover(id: String, coverBody: okhttp3.RequestBody): Playlist = throw NotImplementedError()
         override suspend fun deletePlaylist(id: String): Map<String, Any> = mapOf("success" to true)
-        override suspend fun addSongToPlaylist(id: String, request: com.example.data.models.AddPlaylistSongRequest): Map<String, Any> = mapOf("success" to true)
+        override suspend fun addSongToPlaylist(id: String, request: Map<String, List<Long>>): Map<String, Any> = mapOf("success" to true)
         override suspend fun removeSongFromPlaylist(playlistId: String, songId: String): Map<String, Any> = mapOf("success" to true)
-        override suspend fun sharePlaylist(id: String, request: com.example.data.models.SharePlaylistRequest): Map<String, Any> = mapOf("success" to true)
+        override suspend fun sharePlaylist(id: String, request: Map<String, List<Long>>): Map<String, Any> = mapOf("success" to true)
         override suspend fun getCollaborators(id: String): List<com.example.data.models.Collaborator> = emptyList()
         override suspend fun removeCollaborator(playlistId: String, userId: String): Map<String, Any> = mapOf("success" to true)
         override suspend fun revokeShare(playlistId: String, userId: String): Map<String, Any> = mapOf("success" to true)
         override suspend fun addFavorite(songId: String): Map<String, Any> = mapOf("success" to true)
         override suspend fun removeFavorite(songId: String): Map<String, Any> = mapOf("success" to true)
-        override suspend fun search(query: String): com.example.data.models.SearchResult = com.example.data.models.SearchResult()
+        override suspend fun search(query: String): ResponseBody = """{"items":[]}""".toResponseBody("application/json".toMediaTypeOrNull())
         override suspend fun getLyrics(songId: String): okhttp3.ResponseBody = throw NotImplementedError()
         override suspend fun createLyrics(id: String, body: okhttp3.RequestBody): okhttp3.ResponseBody = throw NotImplementedError()
         override suspend fun updateLyrics(id: String, body: okhttp3.RequestBody): okhttp3.ResponseBody = throw NotImplementedError()
@@ -242,11 +265,22 @@ class PerformanceRegressionTests {
         override suspend fun deleteSong(id: String): Map<String, Any> = mapOf("success" to true)
         override suspend fun getLyricsOffset(id: String): com.example.data.models.LyricsOffsetResponse = throw NotImplementedError()
         override suspend fun updateLyricsOffset(id: String, request: com.example.data.models.UpdateLyricsOffsetRequest): Map<String, Any> = mapOf("success" to true)
-        override suspend fun resolveDownloader(request: com.example.data.models.DownloaderResolveRequest): com.example.data.models.DownloaderResolveResponse = com.example.data.models.DownloaderResolveResponse(emptyList())
-        override suspend fun startDownload(request: com.example.data.models.DownloaderStartRequest): com.example.data.models.DownloaderStartResponse = com.example.data.models.DownloaderStartResponse("job_1", "Started", 1, "Library", "/path")
-        override suspend fun getDownloadJob(jobId: String): com.example.data.models.DownloaderJobResponse = com.example.data.models.DownloaderJobResponse(id = jobId, status = "completed", tracks = emptyList())
-        override suspend fun retryDownloadJob(jobId: String): Map<String, Any> = mapOf("success" to true)
-        override suspend fun getDownloaderSettings(): com.example.data.models.DownloaderSettingsResponse = com.example.data.models.DownloaderSettingsResponse("lib_1", "Library")
+        override suspend fun resolveDownloader(request: com.example.data.models.DownloaderResolveRequest): com.example.data.models.DownloaderResolveResponse =
+            com.example.data.models.DownloaderResolveResponse(emptyList())
+
+        override suspend fun getLibraries(): ResponseBody =
+            """{"libraries":[{"id":1,"name":"Library"}]}""".toResponseBody("application/json".toMediaTypeOrNull())
+
+        override suspend fun startDownload(request: com.example.data.models.DownloaderStartRequest): ResponseBody {
+            val json = """{"job":{"id":"job_1","totalTracks":""" + request.tracks.size + "},"tracks":[]}"
+            return json.toResponseBody("application/json".toMediaTypeOrNull())
+        }
+
+        override suspend fun getDownloadJobs(): ResponseBody =
+            """{"jobs":[]}""".toResponseBody("application/json".toMediaTypeOrNull())
+
+        override suspend fun cancelDownloadJob(jobId: String): Map<String, Any> = mapOf("ok" to true)
+
         override suspend fun getSession(code: String): com.example.data.models.YimlySession = throw NotImplementedError()
         override suspend fun createSession(): com.example.data.models.YimlySession = throw NotImplementedError()
         override suspend fun joinSession(code: String): com.example.data.models.YimlySession = throw NotImplementedError()
@@ -315,13 +349,13 @@ class PerformanceRegressionTests {
             assertTrue(result.isSuccess)
 
             val getPlaylistsIndex = fakeApi.callOrder.indexOf("getPlaylists")
-            val getPlaylistSongsIndex = fakeApi.callOrder.indexOf("getPlaylistSongs_pl_99")
+            val getPlaylistDetailIndex = fakeApi.callOrder.indexOf("getPlaylistById_pl_99")
 
             assertTrue("getPlaylists must be called", getPlaylistsIndex >= 0)
-            assertTrue("getPlaylistSongs must be called for empty playlists", getPlaylistSongsIndex >= 0)
+            assertTrue("Yimzo playlist detail must be fetched for empty summary entries", getPlaylistDetailIndex >= 0)
             assertTrue(
-                "getPlaylists must be called before getPlaylistSongs",
-                getPlaylistsIndex < getPlaylistSongsIndex
+                "getPlaylists must be called before playlist detail",
+                getPlaylistsIndex < getPlaylistDetailIndex
             )
 
             val dbPlaylist = database.musicDao().getPlaylistById("pl_99")
@@ -608,7 +642,7 @@ class PerformanceRegressionTests {
         try {
             var shouldFail = false
             val fakeApi = object : ConcurrencyTrackingApiService() {
-                override suspend fun getPlaylistById(id: String): Playlist {
+                override suspend fun getPlaylistById(id: String): ResponseBody {
                     if (shouldFail) throw IOException("503 Service Unavailable")
                     return super.getPlaylistById(id)
                 }

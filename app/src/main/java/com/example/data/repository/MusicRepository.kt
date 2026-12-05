@@ -9,18 +9,14 @@ import com.example.data.db.PlayHistoryEntity
 import com.example.data.db.PlaylistEntity
 import com.example.data.db.PlaylistSongCrossRef
 import com.example.data.db.toEntity
-import com.example.data.models.AddPlaylistSongRequest
 import com.example.data.models.Album
 import com.example.data.models.Artist
 import com.example.data.models.Collaborator
-import com.example.data.models.CreatePlaylistRequest
 import com.example.data.models.LyricsData
 import com.example.data.models.LyricsFormatMode
 import com.example.data.models.Playlist
 import com.example.data.models.SearchResult
-import com.example.data.models.SharePlaylistRequest
 import com.example.data.models.Song
-import com.example.data.models.UpdatePlaylistRequest
 import com.example.lyrics.LyricsFormatUtils
 import com.example.lyrics.LyricsParser
 import okhttp3.MediaType.Companion.toMediaType
@@ -53,7 +49,7 @@ import okhttp3.ResponseBody
 private data class SyncBatch(
     val remoteSongs: List<Song>?,
     val isCompleteSync: Boolean,
-    val remoteFavorites: List<Song>?,
+    val remoteFavorites: List<String>?,
     val remoteAlbums: List<Album>?,
     val remoteArtists: List<Artist>?,
     val remotePlaylists: List<Playlist>?
@@ -66,6 +62,13 @@ data class ResolvedTrack(
     val playableUrl: String,
     val hasInstrumental: Boolean,
     val isInstrumentalActive: Boolean
+)
+
+private data class RemoteLyricsPayload(
+    val lrc: String?,
+    val elrc: String?,
+    val lrcOffsetMs: Long,
+    val elrcOffsetMs: Long
 )
 
 class MusicRepository(
@@ -138,35 +141,253 @@ class MusicRepository(
      * An unknown or partially malformed payload throws so a bad response cannot be
      * mistaken for a complete empty library sync.
      */
-    private fun parseSongPage(responseBody: ResponseBody): List<Song> {
+    private fun normalizeYimzoSong(item: Any?): Any? {
+        if (item !is Map<*, *>) return item
+        val normalized = linkedMapOf<String, Any?>()
+        item.forEach { (key, value) ->
+            if (key is String) normalized[key] = value
+        }
+
+        // Room and Android UI retain IDs as strings; Yimzo Core uses integer IDs.
+        val rawId = normalized["id"]
+        if (rawId is Number) {
+            val numericId = rawId.toLong()
+            if (numericId.toDouble() == rawId.toDouble()) normalized["id"] = numericId.toString()
+        }
+        if (!normalized.containsKey("artwork_url") && normalized.containsKey("artworkUrl")) {
+            val artwork = normalized["artworkUrl"] as? String
+            normalized["artwork_url"] = if (!artwork.isNullOrBlank() && artwork.startsWith("/")) {
+                ServerUrlConfig.activeServerUrl.trimEnd('/') + artwork
+            } else artwork
+        }
+        if (!normalized.containsKey("has_instrumental") && normalized.containsKey("hasInstrumental")) {
+            normalized["has_instrumental"] = normalized["hasInstrumental"]
+        }
+        if (!normalized.containsKey("is_instrumental") && normalized["variant"] is String) {
+            normalized["is_instrumental"] = (normalized["variant"] as String).equals("instrumental", ignoreCase = true)
+        }
+        if (normalized["album"] == null) normalized["album"] = ""
+        return normalized
+    }
+
+    private fun parseSongObject(value: Any?): Song {
+        val songValue = if (value is Map<*, *> && value.containsKey("song")) value["song"] else value
+        val song = songJsonAdapter.fromJsonValue(normalizeYimzoSong(songValue))
+            ?: throw IOException("Song API response contained an invalid song")
+        if (song.id.isBlank() || song.title.isBlank()) {
+            throw IOException("Song API response contained a song without an ID or title")
+        }
+        return song
+    }
+
+    private fun parseDefaultLibraryId(responseBody: ResponseBody): String {
+        val payload = anyJsonAdapter.fromJson(responseBody.string())
+            ?: throw IOException("Libraries API returned an empty JSON payload")
+        val libraries = (payload as? Map<*, *>)?.get("libraries") as? List<*>
+            ?: throw IOException("Libraries API response is missing libraries")
+        val first = libraries.firstOrNull() as? Map<*, *>
+            ?: throw IOException("No Yimzo media library is configured")
+        val id = first["id"] as? Number
+            ?: throw IOException("Yimzo library response contains an invalid ID")
+        val numericId = id.toLong()
+        if (numericId <= 0L || id.toDouble() != numericId.toDouble()) {
+            throw IOException("Yimzo library response contains an invalid ID")
+        }
+        return numericId.toString()
+    }
+
+    private fun parseDownloadJob(responseBody: ResponseBody, jobId: String): com.example.data.models.DownloaderJobResponse {
+        val payload = anyJsonAdapter.fromJson(responseBody.string())
+            ?: throw IOException("Downloader jobs API returned an empty JSON payload")
+        val jobs = (payload as? Map<*, *>)?.get("jobs") as? List<*>
+            ?: throw IOException("Downloader jobs response is missing jobs")
+        val entry = jobs.firstOrNull { row ->
+            (row as? Map<*, *>)?.get("id")?.toString() == jobId
+        } as? Map<*, *> ?: throw IOException("Download job $jobId was not found")
+        val rawTracks = entry["tracks"] as? List<*> ?: emptyList<Any?>()
+        val overallProgress = (entry["progress"] as? Number)?.toInt() ?: 0
+        val tracks = rawTracks.mapNotNull { raw ->
+            val row = raw as? Map<*, *> ?: return@mapNotNull null
+            val status = row["status"]?.toString()?.lowercase() ?: "queued"
+            com.example.data.models.DownloaderJobTrack(
+                title = row["title"]?.toString().orEmpty(),
+                artist = row["artist"]?.toString().orEmpty(),
+                status = if (status == "ready") "completed" else status,
+                progress = (row["progress"] as? Number)?.toInt()?.takeIf { it > 0 }
+                    ?: if (status == "ready") 100 else if (rawTracks.size == 1) overallProgress else 0,
+                error = row["error"]?.toString()
+            )
+        }
+        val status = entry["status"]?.toString()?.lowercase() ?: "queued"
+        return com.example.data.models.DownloaderJobResponse(
+            id = jobId,
+            status = if (status == "ready") "completed" else status,
+            tracks = tracks
+        )
+    }
+
+    private fun parseDownloadJobCreated(responseBody: ResponseBody): com.example.data.models.DownloaderStartResponse {
+        val payload = anyJsonAdapter.fromJson(responseBody.string())
+            ?: throw IOException("Create download job returned an empty JSON payload")
+        val envelope = payload as? Map<*, *>
+            ?: throw IOException("Unrecognised create download job response")
+        val job = envelope["job"] as? Map<*, *>
+            ?: throw IOException("Create download job response is missing job")
+        val id = job["id"]?.toString()?.takeIf { it.isNotBlank() }
+            ?: throw IOException("Create download job response is missing job ID")
+        val tracks = envelope["tracks"] as? List<*>
+        val total = (job["totalTracks"] as? Number)?.toInt() ?: tracks?.size ?: 0
+        return com.example.data.models.DownloaderStartResponse(
+            jobId = id,
+            message = "Download job queued",
+            totalTracks = total
+        )
+    }
+
+    private fun parseRemoteLyrics(responseBody: ResponseBody): RemoteLyricsPayload {
+        val payload = anyJsonAdapter.fromJson(responseBody.string())
+            ?: throw IOException("Lyrics API returned an empty JSON payload")
+        val values = payload as? Map<*, *>
+            ?: throw IOException("Unrecognised lyrics response structure")
+        fun readOffset(key: String): Long = (values[key] as? Number)?.toLong() ?: 0L
+        return RemoteLyricsPayload(
+            lrc = values["lrc"] as? String,
+            elrc = values["elrc"] as? String,
+            lrcOffsetMs = readOffset("lrcOffsetMs"),
+            elrcOffsetMs = readOffset("elrcOffsetMs")
+        )
+    }
+
+    private fun parseFavoriteIds(responseBody: ResponseBody): List<String> {
+        val payload = anyJsonAdapter.fromJson(responseBody.string())
+            ?: throw IOException("Favorites API returned an empty JSON payload")
+        val rawIds = (payload as? Map<*, *>)?.get("songIds") as? List<*>
+            ?: throw IOException("Favorites API response is missing songIds")
+        return rawIds.map { value ->
+            when (value) {
+                is Number -> {
+                    val id = value.toLong()
+                    if (id <= 0L || value.toDouble() != id.toDouble()) {
+                        throw IOException("Favorites API returned an invalid song ID")
+                    }
+                    id.toString()
+                }
+                is String -> value.trim().takeIf { it.isNotBlank() }
+                    ?: throw IOException("Favorites API returned an empty song ID")
+                else -> throw IOException("Favorites API returned an invalid song ID")
+            }
+        }
+    }
+
+    private fun parseEntityCollection(responseBody: ResponseBody, collectionKey: String): List<Any?> {
+        val payload = anyJsonAdapter.fromJson(responseBody.string())
+            ?: throw IOException("Catalogue API returned an empty JSON payload")
+        if (payload !is Map<*, *>) throw IOException("Unrecognised catalogue response structure")
+        val items = payload[collectionKey] as? List<*>
+            ?: throw IOException("Catalogue response is missing '$collectionKey'")
+        return items
+    }
+
+    private fun normalizeCatalogueEntity(item: Any?, isArtist: Boolean): Any? {
+        if (item !is Map<*, *>) return item
+        val normalized = linkedMapOf<String, Any?>()
+        item.forEach { (key, value) -> if (key is String) normalized[key] = value }
+        val rawId = normalized["id"]
+        if (rawId is Number) {
+            val numericId = rawId.toLong()
+            if (numericId.toDouble() == rawId.toDouble()) normalized["id"] = numericId.toString()
+        }
+        if (!isArtist && !normalized.containsKey("title") && normalized["name"] is String) {
+            normalized["title"] = normalized["name"]
+        }
+        if (!isArtist && !normalized.containsKey("artist") && normalized["artistName"] is String) {
+            normalized["artist"] = normalized["artistName"]
+        }
+        if (isArtist && !normalized.containsKey("avatar_url") && normalized.containsKey("avatarUrl")) {
+            normalized["avatar_url"] = normalized["avatarUrl"]
+        }
+        if (!normalized.containsKey("song_count") && normalized.containsKey("songCount")) {
+            normalized["song_count"] = normalized["songCount"]
+        }
+        if (!normalized.containsKey("artwork_url") && normalized.containsKey("artworkUrl")) {
+            normalized["artwork_url"] = normalized["artworkUrl"]
+        }
+        return normalized
+    }
+
+    private fun parseAlbums(responseBody: ResponseBody): List<Album> =
+        parseEntityCollection(responseBody, "albums").map { item ->
+            songResponseMoshi.adapter(Album::class.java).fromJsonValue(normalizeCatalogueEntity(item, false))
+                ?: throw IOException("Album catalogue contained an invalid item")
+        }
+
+    private fun parseArtists(responseBody: ResponseBody): List<Artist> =
+        parseEntityCollection(responseBody, "artists").map { item ->
+            songResponseMoshi.adapter(Artist::class.java).fromJsonValue(normalizeCatalogueEntity(item, true))
+                ?: throw IOException("Artist catalogue contained an invalid item")
+        }
+
+    private fun normalizeYimzoPlaylist(item: Any?, songsOverride: List<*>? = null): Any? {
+        if (item !is Map<*, *>) return item
+        val normalized = linkedMapOf<String, Any?>()
+        item.forEach { (key, value) -> if (key is String) normalized[key] = value }
+        val rawId = normalized["id"]
+        if (rawId is Number) normalized["id"] = rawId.toLong().toString()
+        val rawUserId = normalized["userId"]
+        if (rawUserId is Number) normalized["userId"] = rawUserId.toLong().toString()
+        if (normalized["shared"] == true) {
+            normalized["isOwner"] = false
+            normalized["canEdit"] = false
+            normalized["permission"] = "view"
+        }
+        val rawSongs = songsOverride ?: (normalized["songs"] as? List<*>)
+        if (rawSongs != null) normalized["songs"] = rawSongs.map(::normalizeYimzoSong)
+        return normalized
+    }
+
+    private fun parsePlaylists(responseBody: ResponseBody): List<Playlist> {
+        val payload = anyJsonAdapter.fromJson(responseBody.string())
+            ?: throw IOException("Playlists API returned an empty JSON payload")
+        val items = (payload as? Map<*, *>)?.get("playlists") as? List<*>
+            ?: throw IOException("Playlists API response is missing playlists")
+        return items.map { item ->
+            songResponseMoshi.adapter(Playlist::class.java).fromJsonValue(normalizeYimzoPlaylist(item))
+                ?: throw IOException("Playlist catalogue contained an invalid item")
+        }
+    }
+
+    private fun parsePlaylist(responseBody: ResponseBody, includeSongs: Boolean): Playlist {
+        val payload = anyJsonAdapter.fromJson(responseBody.string())
+            ?: throw IOException("Playlist API returned an empty JSON payload")
+        val envelope = payload as? Map<*, *>
+            ?: throw IOException("Unrecognised playlist response structure")
+        val rawPlaylist = envelope["playlist"] ?: throw IOException("Playlist response is missing playlist")
+        val songs = if (includeSongs) envelope["songs"] as? List<*> else null
+        return songResponseMoshi.adapter(Playlist::class.java)
+            .fromJsonValue(normalizeYimzoPlaylist(rawPlaylist, songs))
+            ?: throw IOException("Playlist response contained an invalid playlist")
+    }
+
+    private fun parseSongPageWithTotal(responseBody: ResponseBody): Pair<List<Song>, Int?> {
         val payload = anyJsonAdapter.fromJson(responseBody.string())
             ?: throw IOException("Song API returned an empty JSON payload")
-
         fun findItems(value: Any?, depth: Int = 0): List<*>? {
             if (value is List<*>) return value
             if (depth >= 3 || value !is Map<*, *>) return null
-            for (key in listOf("songs", "data", "items", "results", "tracks")) {
+            for (key in listOf("items", "songs", "data", "results", "tracks")) {
                 val nested = value[key] ?: continue
                 val items = findItems(nested, depth + 1)
                 if (items != null) return items
             }
             return null
         }
-
-        val items = findItems(payload)
-            ?: throw IOException("Unrecognised song API response structure")
-
-        if (items.isEmpty()) return emptyList()
-
-        val songs = items.map { item ->
-            songJsonAdapter.fromJsonValue(item)
-                ?: throw IOException("Song API response contained an invalid song")
-        }
-        if (songs.any { it.id.isBlank() || it.title.isBlank() }) {
-            throw IOException("Song API response contained a song without an ID or title")
-        }
-        return songs
+        val items = findItems(payload) ?: throw IOException("Unrecognised song API response structure")
+        val total = (payload as? Map<*, *>)?.get("total") as? Number
+        return items.map(::parseSongObject) to total?.toInt()
     }
+
+    private fun parseSongPage(responseBody: ResponseBody): List<Song> =
+        parseSongPageWithTotal(responseBody).first
 
     fun isPlaylistFresh(playlistId: String): Boolean {
         val lastSync = playlistLastSyncTimes[playlistId.trim()] ?: return false
@@ -249,7 +470,8 @@ class MusicRepository(
             return@withContext localSong
         }
         try {
-            val remoteSong = apiService.getSongById(trimmedId)
+            val response = apiService.getSongById(trimmedId)
+            val remoteSong = parseSongObject(anyJsonAdapter.fromJson(response.string()))
             musicDao.upsertSongs(listOf(remoteSong.toEntity()))
             remoteSong
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -299,7 +521,7 @@ class MusicRepository(
         if (!direct.isNullOrBlank()) return@withContext direct
 
         if (song.hasInstrumental) {
-            return@withContext "${ServerUrlConfig.activeServerUrl}/api/songs/${song.id}/audio?type=instrumental"
+            return@withContext "${ServerUrlConfig.activeServerUrl}/api/songs/${song.id}/audio?variant=instrumental"
         }
 
         val allSongsList = rawAllSongs.firstOrNull() ?: emptyList()
@@ -313,7 +535,7 @@ class MusicRepository(
             return@withContext matchingInst.audioUrl
         }
 
-        "${ServerUrlConfig.activeServerUrl}/api/songs/${song.id}/audio?type=instrumental"
+        "${ServerUrlConfig.activeServerUrl}/api/songs/${song.id}/audio?variant=instrumental"
     }
 
     suspend fun resolvePlayableTrack(song: Song, wantInstrumental: Boolean): ResolvedTrack = withContext(Dispatchers.IO) {
@@ -321,7 +543,7 @@ class MusicRepository(
         val isDirectInst = song.isInstrumentalTrack
 
         val normalUrl = if (isDirectInst) {
-            "$baseUrl/api/songs/${song.id}/audio?type=main"
+            "$baseUrl/api/songs/${song.id}/audio?variant=original"
         } else {
             song.audioUrl
         }
@@ -330,7 +552,7 @@ class MusicRepository(
         val instUrl = if (!directInstUrl.isNullOrBlank()) {
             directInstUrl
         } else {
-            "$baseUrl/api/songs/${song.id}/audio?type=instrumental"
+            "$baseUrl/api/songs/${song.id}/audio?variant=instrumental"
         }
 
         val playableUrl = if (wantInstrumental) instUrl else normalUrl
@@ -367,7 +589,8 @@ class MusicRepository(
             musicDao.updateFavorite(songId, newFav)
         } else {
             try {
-                val remoteSong = apiService.getSongById(songId)
+                val response = apiService.getSongById(songId)
+                val remoteSong = parseSongObject(anyJsonAdapter.fromJson(response.string()))
                 musicDao.upsertSong(remoteSong.toEntity().copy(isFavorite = newFav))
             } catch (_: Exception) {
                 musicDao.updateFavorite(songId, newFav)
@@ -381,17 +604,17 @@ class MusicRepository(
     }
 
     suspend fun createPlaylist(name: String, description: String?, isPublic: Boolean = false): Playlist = withContext(Dispatchers.IO) {
-        val request = CreatePlaylistRequest(name = name, description = description, isPublic = isPublic)
-        val remotePlaylist = apiService.createPlaylist(request)
+        if (isPublic) throw UnsupportedOperationException("Yimzo Core does not currently support public/private playlists.")
+        val remotePlaylist = parsePlaylist(apiService.createPlaylist(mapOf("name" to name, "description" to description)), includeSongs = false)
         val freshPlaylist = remotePlaylist.copy(createdAt = System.currentTimeMillis().toString())
         musicDao.insertPlaylist(freshPlaylist.toEntity())
         freshPlaylist
     }
 
     suspend fun updatePlaylist(playlistId: String, name: String, description: String?, isPublic: Boolean? = null): Playlist = withContext(Dispatchers.IO) {
-        val request = UpdatePlaylistRequest(name = name, description = description, isPublic = isPublic)
+        if (isPublic == true) throw UnsupportedOperationException("Yimzo Core does not currently support public playlists.")
         val existingPlaylist = musicDao.getPlaylistById(playlistId)
-        val updatedPlaylist = apiService.updatePlaylist(playlistId, request)
+        val updatedPlaylist = parsePlaylist(apiService.updatePlaylist(playlistId, mapOf("name" to name, "description" to description)), includeSongs = false)
         val freshPlaylist = updatedPlaylist.copy(
             createdAt = existingPlaylist?.createdAt?.takeIf { it.isNotBlank() } ?: updatedPlaylist.createdAt
         )
@@ -408,60 +631,13 @@ class MusicRepository(
     }
 
     suspend fun updatePlaylistArtwork(playlistId: String, localUri: String?) = withContext(Dispatchers.IO) {
-        val existingPlaylist = musicDao.getPlaylistById(playlistId)
-        if (!localUri.isNullOrBlank()) {
-            val uriString = localUri.trim()
-            var imageBytes: ByteArray? = null
-            var mimeType = "image/jpeg"
-
-            if (uriString.startsWith("content://", ignoreCase = true) && context != null) {
-                val uri = android.net.Uri.parse(uriString)
-                mimeType = context.contentResolver.getType(uri) ?: "image/jpeg"
-                imageBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            } else {
-                val filePath = if (uriString.startsWith("file://", ignoreCase = true)) {
-                    uriString.removePrefix("file://")
-                } else {
-                    uriString
-                }
-                val file = java.io.File(filePath)
-                if (file.exists() && file.isFile) {
-                    imageBytes = file.readBytes()
-                    mimeType = if (file.extension.equals("png", ignoreCase = true)) "image/png" else "image/jpeg"
-                }
-            }
-
-            if (imageBytes == null || imageBytes.isEmpty()) {
-                throw java.io.IOException("Could not read image file or content URI: $localUri")
-            }
-
-            val mediaType = mimeType.toMediaTypeOrNull() ?: "image/jpeg".toMediaType()
-            val requestBody = okhttp3.RequestBody.create(mediaType, imageBytes)
-            val uploaded = apiService.uploadPlaylistCover(playlistId, requestBody)
-            val freshUploaded = uploaded.copy(
-                createdAt = existingPlaylist?.createdAt?.takeIf { it.isNotBlank() } ?: uploaded.createdAt
-            )
-            musicDao.insertPlaylist(freshUploaded.toEntity())
-        } else {
-            // Only clear the local artwork after the server confirms the change.
-            val playlist = existingPlaylist?.toPlaylist() ?: apiService.getPlaylistById(playlistId)
-            val request = UpdatePlaylistRequest(
-                name = playlist.name,
-                description = playlist.description,
-                isPublic = playlist.isPublic,
-                coverUrl = null
-            )
-            val updatedRemote = apiService.updatePlaylist(playlistId, request)
-            val freshRemote = updatedRemote.copy(
-                createdAt = existingPlaylist?.createdAt?.takeIf { it.isNotBlank() } ?: updatedRemote.createdAt
-            )
-            musicDao.insertPlaylist(freshRemote.toEntity())
-        }
-        clearPlaylistSyncCache(playlistId)
+        throw UnsupportedOperationException("Yimzo Core does not currently expose playlist cover upload or removal.")
     }
 
     suspend fun addSongToPlaylist(playlistId: String, songId: String) = withContext(Dispatchers.IO) {
-        apiService.addSongToPlaylist(playlistId, AddPlaylistSongRequest(songId = songId))
+        val numericSongId = songId.toLongOrNull()
+            ?: throw IllegalArgumentException("Yimzo Core playlist membership requires a numeric song ID.")
+        apiService.addSongToPlaylist(playlistId, mapOf("songIds" to listOf(numericSongId)))
         val refreshResult = refreshPlaylistDetail(playlistId, force = true)
         if (refreshResult.isFailure) {
             Log.w(
@@ -489,22 +665,15 @@ class MusicRepository(
     }
 
     suspend fun sharePlaylist(playlistId: String, username: String, permission: String) = withContext(Dispatchers.IO) {
-        apiService.sharePlaylist(playlistId, SharePlaylistRequest(username = username, permission = permission))
+        throw UnsupportedOperationException("Yimzo Core sharing requires numeric user IDs; the Android username/permission sharing flow is not supported yet.")
     }
 
     suspend fun getCollaborators(playlistId: String): List<Collaborator> = withContext(Dispatchers.IO) {
-        apiService.getCollaborators(playlistId)
+        throw UnsupportedOperationException("Yimzo Core does not currently expose playlist collaborator listing.")
     }
 
     suspend fun revokeShare(playlistId: String, userId: String) = withContext(Dispatchers.IO) {
-        try {
-            apiService.revokeShare(playlistId, userId)
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (e: Exception) {
-            Log.w("MusicRepository", "Primary playlist share revoke failed; trying collaborator removal", e)
-            apiService.removeCollaborator(playlistId, userId)
-        }
+        throw UnsupportedOperationException("Yimzo Core does not currently expose playlist share revocation.")
     }
 
     suspend fun refreshPlaylistDetail(playlistId: String, force: Boolean = false): Result<Unit> = withContext(Dispatchers.IO) {
@@ -519,11 +688,10 @@ class MusicRepository(
         }
 
         try {
-            val remotePlaylist = apiService.getPlaylistById(trimmedId)
-            val songs = if (remotePlaylist.songs.isNotEmpty()) {
-                remotePlaylist.songs
-            } else {
-                apiService.getPlaylistSongs(trimmedId)
+            val remotePlaylist = parsePlaylist(apiService.getPlaylistById(trimmedId), includeSongs = true)
+            val songs = remotePlaylist.songs
+            if (songs.size < remotePlaylist.songCount) {
+                throw IOException("Playlist detail response was incomplete")
             }
 
             val localPl = musicDao.getPlaylistById(trimmedId)
@@ -535,7 +703,7 @@ class MusicRepository(
                 createdAt = localPl?.createdAt?.takeIf { it.isNotBlank() } ?: remotePlaylist.createdAt
             )
             musicDao.insertPlaylist(playlistWithCorrectCount.toEntity())
-            musicDao.safeSyncPlaylistSongs(trimmedId, songs.map { it.toEntity() }, remotePlaylist.songCount)
+            musicDao.safeSyncPlaylistSongs(trimmedId, songs.map { it.toEntity() }, remotePlaylist.songCount.takeIf { it > 0 } ?: songs.size)
             markPlaylistSynced(trimmedId)
             Result.success(Unit)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -546,14 +714,23 @@ class MusicRepository(
         }
     }
 
-    suspend fun getDownloaderSettings(): com.example.data.models.DownloaderSettingsResponse = withContext(Dispatchers.IO) {
-        apiService.getDownloaderSettings()
+    suspend fun getDefaultLibraryId(): String = withContext(Dispatchers.IO) {
+        parseDefaultLibraryId(apiService.getLibraries())
     }
 
-    suspend fun resolveExternalTracks(query: String): List<com.example.data.models.ExternalTrack> = withContext(Dispatchers.IO) {
+    suspend fun resolveExternalTracks(
+        query: String,
+        limit: Int = 10,
+        offset: Int = 0
+    ): List<com.example.data.models.ExternalTrack> = withContext(Dispatchers.IO) {
         try {
-            val response = apiService.resolveDownloader(com.example.data.models.DownloaderResolveRequest(urlOrQuery = query))
-            response.tracks
+            apiService.resolveDownloader(
+                com.example.data.models.DownloaderResolveRequest(
+                    query = query,
+                    limit = limit.coerceIn(1, 50),
+                    offset = offset.coerceAtLeast(0)
+                )
+            ).tracks
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {
@@ -562,16 +739,29 @@ class MusicRepository(
         }
     }
 
-    suspend fun startDownload(libraryId: String, tracks: List<com.example.data.models.ExternalTrack>): com.example.data.models.DownloaderStartResponse = withContext(Dispatchers.IO) {
-        apiService.startDownload(com.example.data.models.DownloaderStartRequest(libraryId = libraryId, tracks = tracks))
+    suspend fun startDownload(
+        libraryId: String,
+        tracks: List<com.example.data.models.ExternalTrack>
+    ): com.example.data.models.DownloaderStartResponse = withContext(Dispatchers.IO) {
+        val numericLibraryId = libraryId.toLongOrNull()
+            ?: throw IllegalArgumentException("Yimzo Core requires a numeric media library ID.")
+        parseDownloadJobCreated(
+            apiService.startDownload(
+                com.example.data.models.DownloaderStartRequest(libraryId = numericLibraryId, tracks = tracks)
+            )
+        )
     }
 
     suspend fun getDownloadJob(jobId: String): com.example.data.models.DownloaderJobResponse = withContext(Dispatchers.IO) {
-        apiService.getDownloadJob(jobId)
+        parseDownloadJob(apiService.getDownloadJobs(), jobId)
+    }
+
+    suspend fun cancelDownloadJob(jobId: String): Map<String, Any> = withContext(Dispatchers.IO) {
+        apiService.cancelDownloadJob(jobId)
     }
 
     suspend fun retryDownloadJob(jobId: String): Map<String, Any> = withContext(Dispatchers.IO) {
-        apiService.retryDownloadJob(jobId)
+        throw UnsupportedOperationException("Yimzo Core does not currently expose a retry-failed download endpoint.")
     }
 
     fun searchFlow(query: String): Flow<SearchResult> {
@@ -581,7 +771,7 @@ class MusicRepository(
         val remoteSearch: Flow<SearchResult?> = flow {
             emit(
                 try {
-                    withContext(Dispatchers.IO) { apiService.search(cleanQuery) }
+                    withContext(Dispatchers.IO) { SearchResult(songs = parseSongPage(apiService.search(cleanQuery))) }
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -671,22 +861,32 @@ class MusicRepository(
                 mode = formatMode
             )
             if (parsed.lines.isNotEmpty()) {
-                return@withContext parsed
+                val cachedOffset = if (formatMode == LyricsFormatMode.ELRC) song.elrcOffsetMs else song.lrcOffsetMs
+                return@withContext parsed.copy(offsetMs = cachedOffset)
             }
         }
 
-        // Fetch from API
+        // Yimzo returns both LRC/eLRC text and independent offsets in one JSON response.
         var rawRemote: String? = null
+        var remoteOffsetMs = if (formatMode == LyricsFormatMode.ELRC) song.elrcOffsetMs else song.lrcOffsetMs
         try {
-            val responseBody = apiService.getLyrics(cleanSongId)
-            rawRemote = responseBody.string()
+            val remote = parseRemoteLyrics(apiService.getLyrics(cleanSongId))
+            val preferredLyrics = if (formatMode == LyricsFormatMode.ELRC) remote.elrc else remote.lrc
+            val fallbackLyrics = if (formatMode == LyricsFormatMode.ELRC) remote.lrc else remote.elrc
+            rawRemote = preferredLyrics?.takeIf { it.isNotBlank() } ?: fallbackLyrics
+            remoteOffsetMs = if (!preferredLyrics.isNullOrBlank()) {
+                if (formatMode == LyricsFormatMode.ELRC) remote.elrcOffsetMs else remote.lrcOffsetMs
+            } else {
+                if (formatMode == LyricsFormatMode.ELRC) remote.lrcOffsetMs else remote.elrcOffsetMs
+            }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {
             Log.w("MusicRepository", "Failed to fetch lyrics for $cleanSongId; using cached song lyrics", e)
         }
 
-        val rawTextToUse = if (!rawRemote.isNullOrBlank()) rawRemote else song.lyricsText.takeIf { allowSongFallback }
+        val rawTextToUse = rawRemote?.takeIf { it.isNotBlank() }
+            ?: song.lyricsText.takeIf { allowSongFallback }
 
         if (!rawTextToUse.isNullOrBlank()) {
             val hasWordTags = LyricsFormatUtils.hasWordTimingTags(rawTextToUse)
@@ -732,7 +932,7 @@ class MusicRepository(
                 songDurationMs = song.durationMs,
                 mode = formatMode
             )
-            return@withContext parsed
+            return@withContext parsed.copy(offsetMs = remoteOffsetMs)
         }
 
         LyricsParser.parse(
@@ -740,13 +940,22 @@ class MusicRepository(
             songId = cleanSongId,
             songDurationMs = song.durationMs,
             mode = formatMode
-        )
+        ).copy(offsetMs = remoteOffsetMs)
     }
 
-    suspend fun getLyricsText(songId: String): String = withContext(Dispatchers.IO) {
+    suspend fun getLyricsText(
+        songId: String,
+        formatMode: LyricsFormatMode = LyricsFormatMode.LRC
+    ): String = withContext(Dispatchers.IO) {
         try {
-            val responseBody = apiService.getLyrics(songId)
-            return@withContext responseBody.string()
+            val remote = parseRemoteLyrics(apiService.getLyrics(songId))
+            val preferred = if (formatMode == LyricsFormatMode.ELRC) remote.elrc else remote.lrc
+            val fallback = if (formatMode == LyricsFormatMode.ELRC) remote.lrc else remote.elrc
+            preferred?.takeIf { it.isNotBlank() } ?: fallback?.let { text ->
+                if (formatMode == LyricsFormatMode.LRC && LyricsFormatUtils.hasWordTimingTags(text)) {
+                    LyricsFormatUtils.convertElrcToLrc(text)
+                } else text
+            }.orEmpty()
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {
@@ -755,27 +964,17 @@ class MusicRepository(
         }
     }
 
-    suspend fun updateLyrics(songId: String, lrcText: String): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun updateLyrics(
+        songId: String,
+        lrcText: String,
+        formatMode: LyricsFormatMode = LyricsFormatMode.LRC
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
-            val body = okhttp3.RequestBody.create("text/plain; charset=utf-8".toMediaType(), lrcText)
-            try {
-                apiService.updateLyrics(songId, body)
-            } catch (e: HttpException) {
-                if (e.code() == 404 || e.code() == 405) {
-                    try {
-                        apiService.createLyrics(songId, body)
-                    } catch (e2: HttpException) {
-                        if (e2.code() == 404 || e2.code() == 405) {
-                            apiService.patchLyrics(songId, body)
-                        } else {
-                            throw e2
-                        }
-                    }
-                } else {
-                    throw e
-                }
-            }
-            musicDao.deleteAllLyricResourcesForSong(songId.trim())
+            apiService.updateLyricsJson(
+                songId,
+                mapOf("format" to formatMode.name.lowercase(), "content" to lrcText)
+            )
+            musicDao.deleteLyricResource(songId.trim(), formatMode.name)
             Result.success(Unit)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
@@ -784,37 +983,21 @@ class MusicRepository(
         }
     }
 
-    suspend fun deleteLrc(songId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
-            apiService.deleteLrc(songId)
-            musicDao.deleteAllLyricResourcesForSong(songId.trim())
-            Result.success(Unit)
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
+    suspend fun deleteLrc(songId: String): Result<Unit> = Result.failure(
+        UnsupportedOperationException("Yimzo Core does not currently expose lyric deletion.")
+    )
 
-    suspend fun deleteSong(songId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
-            apiService.deleteSong(songId)
-            musicDao.deleteSongById(songId.trim())
-            musicDao.deleteAllLyricResourcesForSong(songId.trim())
-            musicDao.cleanOrphanPlaylistSongs()
-            musicDao.cleanOrphanPlayHistory()
-            Result.success(Unit)
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
+    suspend fun deleteSong(songId: String): Result<Unit> = Result.failure(
+        UnsupportedOperationException("Yimzo Core does not currently expose song deletion.")
+    )
 
-    suspend fun getLyricsOffset(songId: String): Long? = withContext(Dispatchers.IO) {
+    suspend fun getLyricsOffset(
+        songId: String,
+        formatMode: LyricsFormatMode = LyricsFormatMode.ELRC
+    ): Long? = withContext(Dispatchers.IO) {
         try {
             val response = apiService.getLyricsOffset(songId)
-            return@withContext response.lyricOffset
+            if (formatMode == LyricsFormatMode.ELRC) response.elrcOffsetMs else response.lrcOffsetMs
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {
@@ -823,9 +1006,19 @@ class MusicRepository(
         }
     }
 
-    suspend fun updateLyricsOffset(songId: String, offsetMs: Long): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun updateLyricsOffset(
+        songId: String,
+        offsetMs: Long,
+        formatMode: LyricsFormatMode = LyricsFormatMode.ELRC
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
-            apiService.updateLyricsOffset(songId, com.example.data.models.UpdateLyricsOffsetRequest(offsetMs))
+            apiService.updateLyricsOffset(
+                songId,
+                com.example.data.models.UpdateLyricsOffsetRequest(
+                    format = formatMode.name.lowercase(),
+                    offsetMs = offsetMs
+                )
+            )
             musicDao.updateSongLyricOffset(songId.trim(), offsetMs)
             Result.success(Unit)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -836,48 +1029,58 @@ class MusicRepository(
     }
 
     /**
-     * The server's GET /api/songs endpoint returns one complete JSON array.
-     * It does not implement page/limit pagination. Do not send page parameters
-     * or infer completeness from a page size: a truncated/empty response must
-     * never trigger stale-cache deletion.
+     * Yimzo returns { items, total } and supports limit/offset. Fetch every page
+     * before allowing stale-cache cleanup; a partial response must never erase
+     * songs that simply fell beyond the first page.
      */
     private suspend fun fetchAllRemoteSongs(): Pair<List<Song>?, Boolean> {
-        val response = try {
-            apiService.getSongs()
+        val allSongs = mutableListOf<Song>()
+        var expectedTotal: Int? = null
+        var offset = 0
+        try {
+            do {
+                val response = apiService.getSongs(limit = 500, offset = offset)
+                val (pageSongs, total) = parseSongPageWithTotal(response)
+                if (total == null) {
+                    Log.w("MusicRepository", "Catalogue response omitted total; preserving cached library.")
+                    return Pair(null, false)
+                }
+                if (expectedTotal != null && expectedTotal != total) {
+                    Log.w("MusicRepository", "Catalogue total changed during pagination; preserving cached library.")
+                    return Pair(null, false)
+                }
+                expectedTotal = total
+                allSongs.addAll(pageSongs)
+                if (pageSongs.isEmpty() && offset < total) {
+                    Log.w("MusicRepository", "Catalogue page was empty before the reported total; preserving cached library.")
+                    return Pair(null, false)
+                }
+                offset += pageSongs.size
+            } while (offset < (expectedTotal ?: 0))
+
+            val uniqueSongs = allSongs
+                .filter { it.id.isNotBlank() && it.title.isNotBlank() }
+                .distinctBy { it.id.trim() }
+            if (uniqueSongs.isEmpty()) {
+                Log.w("MusicRepository", "Catalogue was empty; preserving the local library.")
+                return Pair(emptyList(), false)
+            }
+            if (uniqueSongs.size != expectedTotal) {
+                Log.w("MusicRepository", "Catalogue item count did not match total; preserving the local library.")
+                return Pair(null, false)
+            }
+            Log.i("MusicRepository", "Fetched complete Yimzo catalogue: total=$expectedTotal, unique=${uniqueSongs.size}")
+            return Pair(uniqueSongs, true)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {
             if (e is retrofit2.HttpException && e.code() == 401) {
                 Log.w("MusicRepository", "Unauthorized song catalogue request (HTTP 401); preserving cached library.")
             } else {
-                Log.e("MusicRepository", "Failed to fetch song catalogue: ${e.message}", e)
+                Log.e("MusicRepository", "Failed to fetch complete song catalogue: ${e.message}", e)
             }
             return Pair(null, false)
         }
-
-        val songs = try {
-            parseSongPage(response)
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (e: Exception) {
-            Log.e("MusicRepository", "Invalid song catalogue response; preserving cached library: ${e.message}", e)
-            return Pair(null, false)
-        }
-
-        val uniqueSongs = songs
-            .filter { it.id.isNotBlank() && it.title.isNotBlank() }
-            .distinctBy { it.id.trim() }
-
-        if (uniqueSongs.isEmpty()) {
-            Log.w("MusicRepository", "Song catalogue response was empty; treating sync as incomplete and preserving cached songs.")
-            return Pair(emptyList(), false)
-        }
-
-        Log.i(
-            "MusicRepository",
-            "Fetched complete song catalogue response: received=${songs.size}, unique=${uniqueSongs.size}"
-        )
-        return Pair(uniqueSongs, true)
     }
     suspend fun syncWithBackend(): Result<Unit> = withContext(Dispatchers.IO) {
         val token = preferencesManager?.authTokenFlow?.firstOrNull()
@@ -891,7 +1094,7 @@ class MusicRepository(
                 val songsDeferred = async { fetchAllRemoteSongs() }
                 val favoritesDeferred = async {
                     try {
-                        apiService.getFavorites()
+                        parseFavoriteIds(apiService.getFavorites())
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
                     } catch (e: Exception) {
@@ -901,7 +1104,7 @@ class MusicRepository(
                 }
                 val albumsDeferred = async {
                     try {
-                        apiService.getAlbums()
+                        parseAlbums(apiService.getAlbums())
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
                     } catch (e: Exception) {
@@ -911,7 +1114,7 @@ class MusicRepository(
                 }
                 val artistsDeferred = async {
                     try {
-                        apiService.getArtists()
+                        parseArtists(apiService.getArtists())
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
                     } catch (e: Exception) {
@@ -921,7 +1124,7 @@ class MusicRepository(
                 }
                 val playlistsDeferred = async {
                     try {
-                        apiService.getPlaylists()
+                        parsePlaylists(apiService.getPlaylists())
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
                     } catch (e: Exception) {
@@ -966,7 +1169,7 @@ class MusicRepository(
             // A successful empty response means there are no favorites. A null
             // response means the endpoint failed, so retain the current local state.
             if (remoteFavorites != null) {
-                val favIds = remoteFavorites.map { it.id.trim() }.filter { it.isNotBlank() }
+                val favIds = remoteFavorites.map { it.trim() }.filter { it.isNotBlank() }
                 musicDao.replaceFavorites(favIds)
             }
 
@@ -1006,35 +1209,42 @@ class MusicRepository(
                 val validIds = remotePlaylists.map { it.id.trim() }.filter { it.isNotBlank() }
                 musicDao.deleteStalePlaylists(validIds)
                 for (pl in remotePlaylists) {
-                    val localPl = musicDao.getPlaylistById(pl.id.trim())
-                    val finalCover = pl.coverUrl
-                    val plToInsert = pl.copy(
-                        id = pl.id.trim(),
-                        rawCoverUrl = finalCover,
-                        createdAt = localPl?.createdAt?.takeIf { it.isNotBlank() } ?: pl.createdAt
-                    )
-                    musicDao.insertPlaylist(plToInsert.toEntity())
-                    if (pl.songs.isNotEmpty()) {
-                        musicDao.safeSyncPlaylistSongs(pl.id.trim(), pl.songs.map { it.toEntity() })
-                        markPlaylistSynced(pl.id.trim())
-                    } else {
+                    val playlistId = pl.id.trim()
+                    var playlistWithSongs = pl
+                    if (pl.songs.size < pl.songCount || pl.songs.isEmpty()) {
                         try {
-                            val plSongs = apiService.getPlaylistSongs(pl.id.trim())
-                            musicDao.safeSyncPlaylistSongs(pl.id.trim(), plSongs.map { it.toEntity() })
-                            markPlaylistSynced(pl.id.trim())
+                            playlistWithSongs = parsePlaylist(apiService.getPlaylistById(playlistId), includeSongs = true)
+                            if (playlistWithSongs.songs.size < playlistWithSongs.songCount) {
+                                throw IOException("Playlist detail response was incomplete")
+                            }
                         } catch (cancelled: kotlinx.coroutines.CancellationException) {
                             throw cancelled
                         } catch (e: Exception) {
                             playlistDetailFailures++
-                            // Keep the existing cached playlist tracks when a refresh fails,
-                            // but make the failure visible for diagnosis.
                             Log.w(
                                 "MusicRepository",
-                                "Failed to refresh songs for playlist ${pl.id.trim()}; keeping cached playlist data",
+                                "Failed to refresh playlist $playlistId; keeping cached playlist data",
                                 e
                             )
+                            continue
                         }
                     }
+
+                    val localPl = musicDao.getPlaylistById(playlistId)
+                    val finalCover = playlistWithSongs.coverUrl
+                    val plToInsert = playlistWithSongs.copy(
+                        id = playlistId,
+                        songCount = playlistWithSongs.songs.size,
+                        rawCoverUrl = finalCover,
+                        createdAt = localPl?.createdAt?.takeIf { it.isNotBlank() } ?: playlistWithSongs.createdAt
+                    )
+                    musicDao.insertPlaylist(plToInsert.toEntity())
+                    musicDao.safeSyncPlaylistSongs(
+                        playlistId,
+                        playlistWithSongs.songs.map { it.toEntity() },
+                        plToInsert.songCount
+                    )
+                    markPlaylistSynced(playlistId)
                 }
             }
 
@@ -1080,7 +1290,7 @@ class MusicRepository(
 
         fun externalTrackIdentity(track: com.example.data.models.ExternalTrack): String {
             val base = "${normalizeTrackIdentityPart(track.title)}|${normalizeTrackIdentityPart(track.artist)}"
-            val album = normalizeTrackIdentityPart(track.album)
+            val album = normalizeTrackIdentityPart(track.album.orEmpty())
             return buildString {
                 append(base)
                 if (album.isNotBlank() || track.durationSeconds > 0L) {

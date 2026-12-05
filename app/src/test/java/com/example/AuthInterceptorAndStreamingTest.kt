@@ -55,7 +55,7 @@ class AuthInterceptorAndStreamingTest {
         val backendApiUrl = "https://yimly.robinhort.link/api/songs".toHttpUrl()
         assertTrue(AuthInterceptor.isBackendUrl(backendApiUrl, configuredBase))
 
-        val backendAudioUrl = "https://yimly.robinhort.link/api/songs/123/audio?type=main".toHttpUrl()
+        val backendAudioUrl = "https://yimly.robinhort.link/api/songs/123/audio?variant=original".toHttpUrl()
         assertTrue(AuthInterceptor.isBackendUrl(backendAudioUrl, configuredBase))
 
         // 2. Lookalike hostnames MUST be rejected
@@ -89,7 +89,7 @@ class AuthInterceptorAndStreamingTest {
     }
 
     @Test
-    fun testBearerTokenNeverAttachedToExternalHosts() {
+    fun testSessionCookieNeverAttachedToExternalHosts() {
         AuthTokenHolder.token = "super_secret_session_token_123"
 
         val interceptor = AuthInterceptor(
@@ -120,15 +120,16 @@ class AuthInterceptorAndStreamingTest {
         client.newCall(req).execute().close()
 
         assertNotNull(capturedRequest)
-        // External host must NOT receive Authorization header
+        // External host must NOT receive either authentication mechanism.
         assertNull(capturedRequest?.header("Authorization"))
+        assertNull(capturedRequest?.header("Cookie"))
         // External host URL must NOT be rewritten
         assertEquals("s3.amazonaws.com", capturedRequest?.url?.host)
         assertEquals("https://s3.amazonaws.com/external-bucket/audio.mp3?X-Amz-Signature=xyz789", capturedRequest?.url.toString())
     }
 
     @Test
-    fun testBearerTokenAttachedToBackendRequests() = kotlinx.coroutines.runBlocking {
+    fun testSessionCookieAttachedToBackendRequests() = kotlinx.coroutines.runBlocking {
         preferencesManager.saveAuthSession(
             token = "valid_user_jwt_456",
             userId = "usr_1",
@@ -165,7 +166,8 @@ class AuthInterceptorAndStreamingTest {
         client.newCall(req).execute().close()
 
         assertNotNull(capturedRequest)
-        assertEquals("Bearer valid_user_jwt_456", capturedRequest?.header("Authorization"))
+        assertEquals("yimsta_token=valid_user_jwt_456", capturedRequest?.header("Cookie"))
+        assertNull("Yimzo uses cookie sessions, not bearer auth", capturedRequest?.header("Authorization"))
         assertEquals("audio/*, */*", capturedRequest?.header("Accept"))
     }
 
@@ -315,8 +317,8 @@ class AuthInterceptorAndStreamingTest {
         assertEquals("custom-lan-host", capturedRequest?.url?.host)
         assertEquals(8080, capturedRequest?.url?.port)
         assertEquals("/api/songs", capturedRequest?.url?.encodedPath)
-        // Authorization header must be attached
-        assertEquals("Bearer dynamic_switch_user_token", capturedRequest?.header("Authorization"))
+        // Yimzo session cookie must be attached after the configured-host rewrite.
+        assertEquals("yimsta_token=dynamic_switch_user_token", capturedRequest?.header("Cookie"))
     }
 
     @Test
@@ -347,14 +349,14 @@ class AuthInterceptorAndStreamingTest {
 
         // ExoPlayer generates audio request with current active server URL
         val req = Request.Builder()
-            .url("http://custom-lan-host:8080/api/songs/456/audio?type=main")
+            .url("http://custom-lan-host:8080/api/songs/456/audio?variant=original")
             .build()
 
         client.newCall(req).execute().close()
 
         assertNotNull(capturedRequest)
-        assertEquals("http://custom-lan-host:8080/api/songs/456/audio?type=main", capturedRequest?.url.toString())
-        assertEquals("Bearer media_stream_user_token", capturedRequest?.header("Authorization"))
+        assertEquals("http://custom-lan-host:8080/api/songs/456/audio?variant=original", capturedRequest?.url.toString())
+        assertEquals("yimsta_token=media_stream_user_token", capturedRequest?.header("Cookie"))
         assertEquals("audio/*, */*", capturedRequest?.header("Accept"))
     }
 
@@ -394,5 +396,6 @@ class AuthInterceptorAndStreamingTest {
         assertNotNull(capturedRequest)
         assertEquals("https://s3.amazonaws.com/music-storage/song.flac?X-Amz-Signature=secret123", capturedRequest?.url.toString())
         assertNull("External CDN URL must never receive Authorization bearer token", capturedRequest?.header("Authorization"))
+        assertNull("External CDN URL must never receive Yimzo session cookie", capturedRequest?.header("Cookie"))
     }
 }
